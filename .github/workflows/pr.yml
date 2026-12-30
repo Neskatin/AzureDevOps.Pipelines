@@ -1,42 +1,49 @@
 # =============================================================================
-# Workflow: nightly.yml
+# Workflow: pr.yml
 #
 # Purpose:
-#   Nightly validation for Blueprint.Common.
+#   Pull request validation for AzureDevOps.Pipelines.
 #
 # Features:
 #   - Runs `make check`, the same checks as on a developer machine
 #   - No publishing or deployment
 #
 # Triggers:
-#   - Nightly: scheduled validation on main (02:00 UTC)
+#   - PR: pull requests targeting main
 #   - Manual: workflow_dispatch
 # =============================================================================
 
-name: Nightly
+name: PR Validation
 
 on:
-  schedule:
-    - cron: "0 2 * * *" # nightly validation
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: nightly-${{ github.ref }}
-  cancel-in-progress: false
+  group: pr-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   check:
-    name: "Nightly: Check"
-    if: github.ref == 'refs/heads/main'
+    name: "PR: Check"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      # Add the toolchain setup for your stack here (e.g. actions/setup-node).
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
 
       - name: Run checks
         run: make check

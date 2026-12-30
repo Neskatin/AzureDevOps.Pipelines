@@ -1,0 +1,410 @@
+# ============================================================
+# Pipeline: npm_azure_artifacts.yml
+#
+# Purpose:
+#   Publishes NPM packages to an Azure Artifacts feed.
+#   Downloads artifacts from a previous build pipeline
+#   and pushes them to the configured Azure Artifacts
+#   NPM registry using the selected package manager.
+#
+# Supports:
+#   - Microsoft Hosted Agents
+#   - Self Hosted Agents
+#
+# Features:
+#   - Downloads NPM package artifacts from current or source pipeline
+#   - Authenticates via npmAuthenticate task (no manual .npmrc logic)
+#   - Publishes NPM tarballs to Azure Artifacts feed
+#   - Supports multiple package managers: pnpm, npm, yarn, bun
+#   - Publishes resolved Node.js and package manager versions as output variables
+#
+# Parameters:
+#   - artifactName
+#   - artifactsFeed
+#   - packageManager (pnpm | npm | yarn | bun)
+#   - nodeVersion
+#   - dependsOn
+#   - environment
+#   - jobNameSuffix
+#
+# Usage:
+#   jobs:
+#     - template: npm_azure_artifacts.yml
+#       parameters:
+#         artifactName: 'npm-packages'
+#         packageManager: 'pnpm'
+#         nodeVersion: '20.x'
+#         dependsOn: []
+#         jobNameSuffix: '_service_a'
+#
+#   # Publish to a project-scoped feed:
+#   jobs:
+#     - template: npm_azure_artifacts.yml
+#       parameters:
+#         artifactsFeed: 'OtherProject/shared-feed'
+# ============================================================
+
+parameters:
+  # Artifact name to download (from a previous build stage/pipeline)
+  - name: artifactName
+    displayName: 'Artifact name containing NPM packages'
+    type: string
+    default: 'npm-packages'
+
+  # Azure Artifacts feed to publish to.
+  # Organization-scoped: 'FeedName'
+  # Project-scoped: 'ProjectName/FeedName'
+  # Default: repository-named feed in the current project
+  - name: artifactsFeed
+    displayName: 'Azure Artifacts feed'
+    type: string
+    default: '$(System.TeamProject)/$(Build.Repository.Name)'
+
+  # Package manager to use for publishing
+  # Supported values: pnpm, npm, yarn, bun
+  - name: packageManager
+    displayName: 'Package manager'
+    type: string
+    default: 'pnpm'
+    values:
+      - pnpm
+      - npm
+      - yarn
+      - bun
+
+  # Node.js version to install (used because this job has no repo checkout)
+  - name: nodeVersion
+    displayName: 'Node.js version'
+    type: string
+    default: '20.x'
+
+  # Jobs this job depends on (pass [] for no dependencies)
+  - name: dependsOn
+    displayName: 'Jobs this job depends on'
+    type: object
+    default: []
+
+  # Optional Azure DevOps environment.
+  # Leave empty to run as a normal job. Set to a string environment name,
+  # environment.resourceName, or the full Azure DevOps environment object.
+  - name: environment
+    displayName: 'Azure DevOps environment'
+    type: object
+    default: ''
+
+  # Optional suffix to append to the job name (e.g. '_service_a' → job_publish_npm_service_a)
+  - name: jobNameSuffix
+    displayName: 'Suffix appended to the job name'
+    type: string
+    default: ''
+
+jobs:
+  - deployment: job_publish_npm${{ parameters.jobNameSuffix }}
+    displayName: 'NPM: Publish to Azure Artifacts'
+    dependsOn: ${{ parameters.dependsOn }}
+    ${{ if ne(parameters.environment, '') }}:
+      environment: ${{ parameters.environment }}
+    workspace:
+      clean: all
+
+    variables:
+      # Resolve the feed: use the parameter if provided, otherwise use
+      # the repository-named feed in the current project.
+      - name: resolvedFeed
+        ${{ if ne(parameters.artifactsFeed, '') }}:
+          value: ${{ parameters.artifactsFeed }}
+        ${{ else }}:
+          value: $(System.TeamProject)/$(Build.Repository.Name)
+
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            # ------------------------------------------------------------
+            # Skip Automatic Artifact Download
+            # ------------------------------------------------------------
+            - download: none
+
+            # ------------------------------------------------------------
+            # Skip Source Checkout (not needed for publishing)
+            # ------------------------------------------------------------
+            - checkout: none
+
+            # ------------------------------------------------------------
+            # Download NPM Package Artifacts
+            # ------------------------------------------------------------
+            - task: DownloadPipelineArtifact@2
+              displayName: 'Download NPM packages'
+              inputs:
+                artifactName: ${{ parameters.artifactName }}
+                targetPath: '$(Pipeline.Workspace)/packages'
+
+            # ------------------------------------------------------------
+            # List Downloaded Packages
+            # ------------------------------------------------------------
+            - bash: |
+                set -e
+
+                echo "=============================================================================="
+                echo "Downloaded NPM Packages"
+                echo "=============================================================================="
+                find "$PACKAGES_DIR" -name "*.tgz" -type f | while read -r package; do
+                  echo "Package: $(basename "$package")"
+                  echo "  Size: $(du -h "$package" | cut -f1)"
+                done
+                echo "=============================================================================="
+              displayName: 'List downloaded packages'
+              env:
+                PACKAGES_DIR: $(Pipeline.Workspace)/packages
+
+            # ------------------------------------------------------------
+            # Validate Package Count
+            # ------------------------------------------------------------
+            - bash: |
+                set -e
+
+                PACKAGE_COUNT=$(find "$PACKAGES_DIR" -name "*.tgz" -type f | wc -l)
+
+                if [ "$PACKAGE_COUNT" -eq 0 ]; then
+                  echo "##[error]No NPM packages found to publish"
+                  exit 1
+                fi
+
+                echo "Found $PACKAGE_COUNT NPM package(s) to publish"
+              displayName: 'Validate packages exist'
+              env:
+                PACKAGES_DIR: $(Pipeline.Workspace)/packages
+
+            # ------------------------------------------------------------
+            # Setup Node.js
+            # ------------------------------------------------------------
+            - task: UseNode@1
+              displayName: 'Setup Node.js'
+              inputs:
+                version: ${{ parameters.nodeVersion }}
+
+            # ------------------------------------------------------------
+            # Setup Package Manager
+            # Installs and activates the selected package manager.
+            # ------------------------------------------------------------
+            - ${{ if eq(parameters.packageManager, 'pnpm') }}:
+                - bash: |
+                    set -e
+
+                    corepack enable
+                    corepack prepare pnpm@latest --activate
+                    pnpm --version
+                  displayName: 'Setup pnpm'
+
+            - ${{ if eq(parameters.packageManager, 'npm') }}:
+                - bash: |
+                    set -e
+
+                    echo "npm is bundled with Node.js — verifying installation"
+                    npm --version
+                  displayName: 'Setup npm'
+
+            - ${{ if eq(parameters.packageManager, 'yarn') }}:
+                - bash: |
+                    set -e
+
+                    corepack enable
+                    corepack prepare yarn@stable --activate
+                    yarn --version
+                  displayName: 'Setup yarn'
+
+            - ${{ if eq(parameters.packageManager, 'bun') }}:
+                - bash: |
+                    set -e
+
+                    curl -fsSL https://bun.sh/install | bash
+                    export BUN_INSTALL="$HOME/.bun"
+                    export PATH="$BUN_INSTALL/bin:$PATH"
+
+                    echo "##vso[task.prependpath]$BUN_INSTALL/bin"
+
+                    bun --version
+                  displayName: 'Setup bun'
+
+            # ------------------------------------------------------------
+            # Publish Resolved Node.js and Package Manager Versions
+            # as Output Variables
+            # ------------------------------------------------------------
+            - bash: |
+                set -e
+
+                NODE_VERSION=$(node --version)
+                PM_VERSION=$($PKG_MANAGER --version)
+
+                echo "Resolved Node.js version:         $NODE_VERSION"
+                echo "Resolved $PKG_MANAGER version:    $PM_VERSION"
+
+                echo "##vso[task.setvariable variable=nodeVersion;isOutput=true]$NODE_VERSION"
+                echo "##vso[task.setvariable variable=packageManagerVersion;isOutput=true]$PM_VERSION"
+                echo "##vso[task.setvariable variable=packageManagerName;isOutput=true]$PKG_MANAGER"
+              name: nodeInfo
+              displayName: 'Publish Node.js and ${{ parameters.packageManager }} versions as output variables'
+              env:
+                PKG_MANAGER: ${{ parameters.packageManager }}
+
+            # ------------------------------------------------------------
+            # Resolve Feed and Build .npmrc for Authentication
+            # Constructs a minimal .npmrc pointing at the resolved Azure
+            # Artifacts feed so that npmAuthenticate can inject credentials.
+            # ------------------------------------------------------------
+            - bash: |
+                set -e
+
+                ORG="${COLLECTION_URI%/}"
+                ARTIFACTS_ORG=$(echo "$ORG" | sed 's|https://dev.azure.com/|https://pkgs.dev.azure.com/|')
+                FEED="$RESOLVED_FEED"
+
+                if [ -z "$FEED" ]; then
+                  echo "##[error]artifactsFeed is required."
+                  exit 1
+                fi
+
+                case "$FEED" in
+                  */*/*|/*|*/)
+                    echo "##[error]Invalid artifactsFeed '$FEED'. Use 'FeedName' for an organization-scoped feed or 'ProjectName/FeedName' for a project-scoped feed."
+                    exit 1
+                    ;;
+                  */*)
+                    PROJECT="${FEED%%/*}"
+                    FEED_NAME="${FEED#*/}"
+                    REGISTRY_URL="${ARTIFACTS_ORG}/${PROJECT}/_packaging/${FEED_NAME}/npm/registry/"
+                    ;;
+                  *)
+                    FEED_NAME="$FEED"
+                    REGISTRY_URL="${ARTIFACTS_ORG}/_packaging/${FEED_NAME}/npm/registry/"
+                    ;;
+                esac
+
+                if ! echo "$REGISTRY_URL" | grep -qiE '^https://.*/npm/registry/'; then
+                  echo "##[error]Constructed feed URL does not look like a valid NPM feed URL: $REGISTRY_URL"
+                  exit 1
+                fi
+
+                echo "##[section]Target feed: $FEED"
+                echo "Registry URL: $REGISTRY_URL"
+
+                printf '%s\n' \
+                  "registry=${REGISTRY_URL}" \
+                  "always-auth=true" \
+                  > "$WORKSPACE_DIR/.npmrc"
+
+                echo ""
+                cat "$WORKSPACE_DIR/.npmrc"
+              displayName: 'Resolve feed and generate .npmrc'
+              env:
+                COLLECTION_URI: $(System.CollectionUri)
+                RESOLVED_FEED: $(resolvedFeed)
+                WORKSPACE_DIR: $(Pipeline.Workspace)
+
+            # ------------------------------------------------------------
+            # Authenticate with Azure Artifacts
+            # ------------------------------------------------------------
+            - task: npmAuthenticate@0
+              displayName: 'Authenticate with Azure Artifacts'
+              inputs:
+                workingFile: '$(Pipeline.Workspace)/.npmrc'
+
+            # ------------------------------------------------------------
+            # Publish Packages to Azure Artifacts
+            # ------------------------------------------------------------
+            - bash: |
+                set -e
+
+                echo "Publishing NPM packages to Azure Artifacts..."
+
+                export NPM_CONFIG_USERCONFIG="$WORKSPACE_DIR/.npmrc"
+
+                find "$PACKAGES_DIR" -name "*.tgz" -type f | while read -r package; do
+                  PACKAGE_NAME=$(basename "$package")
+                  echo ""
+                  echo "Publishing: $PACKAGE_NAME"
+
+                  if [ "$PKG_MANAGER" = "yarn" ]; then
+                    yarn npm publish "$package" --access public
+                  elif [ "$PKG_MANAGER" = "bun" ]; then
+                    bun publish "$package" --access public
+                  elif [ "$PKG_MANAGER" = "pnpm" ]; then
+                    pnpm publish "$package" --access public --no-git-checks
+                  else
+                    npm publish "$package" --access public
+                  fi
+
+                  echo "Successfully published: $PACKAGE_NAME"
+                done
+
+                echo ""
+                echo "=============================================================================="
+                echo "Package publishing complete"
+                echo "=============================================================================="
+              displayName: 'Publish packages to Azure Artifacts'
+              env:
+                PKG_MANAGER: ${{ parameters.packageManager }}
+                PACKAGES_DIR: $(Pipeline.Workspace)/packages
+                WORKSPACE_DIR: $(Pipeline.Workspace)
+
+            # ------------------------------------------------------------
+            # Display Published Package Information
+            # ------------------------------------------------------------
+            - bash: |
+                set -e
+
+                ARTIFACTS_URL=$(echo "$COLLECTION_URI" | sed 's|https://dev.azure.com/|https://pkgs.dev.azure.com/|')
+                ARTIFACTS_ORG="${ARTIFACTS_URL%/}"
+                AZURE_DEVOPS_ORG="${COLLECTION_URI%/}"
+                FEED="$RESOLVED_FEED"
+
+                if [[ "$FEED" == */* ]]; then
+                  PROJECT="${FEED%%/*}"
+                  FEED_NAME="${FEED#*/}"
+                  REGISTRY_URL="${ARTIFACTS_ORG}/${PROJECT}/_packaging/${FEED_NAME}/npm/registry/"
+                  FEED_URL="${AZURE_DEVOPS_ORG}/${PROJECT}/_artifacts/feed/${FEED_NAME}"
+                else
+                  FEED_NAME="$FEED"
+                  REGISTRY_URL="${ARTIFACTS_ORG}/_packaging/${FEED_NAME}/npm/registry/"
+                  FEED_URL="${AZURE_DEVOPS_ORG}/_artifacts/feed/${FEED_NAME}"
+                fi
+
+                echo ""
+                echo "=============================================================================="
+                echo "Published Packages"
+                echo "=============================================================================="
+                echo "View your packages in Azure Artifacts:"
+                echo "$FEED_URL"
+                echo ""
+                echo "NPM registry URL:"
+                echo "$REGISTRY_URL"
+                echo ""
+                echo "To consume these packages, add to your .npmrc:"
+                echo "registry=${REGISTRY_URL}"
+                echo "always-auth=true"
+                echo ""
+                echo "Then install:"
+                find "$PACKAGES_DIR" -name "*.tgz" -type f | sort | while read -r package; do
+                  PACKAGE_JSON=$(tar -xOf "$package" package/package.json 2>/dev/null || true)
+
+                  if [ -z "$PACKAGE_JSON" ]; then
+                    echo "##[warning]Could not read package metadata from: $package"
+                    continue
+                  fi
+
+                  PACKAGE_NAME=$(printf '%s' "$PACKAGE_JSON" | node -e 'let input = ""; process.stdin.on("data", chunk => input += chunk); process.stdin.on("end", () => { const pkg = JSON.parse(input); if (!pkg.name) process.exit(1); process.stdout.write(pkg.name); });')
+                  PACKAGE_VERSION=$(printf '%s' "$PACKAGE_JSON" | node -e 'let input = ""; process.stdin.on("data", chunk => input += chunk); process.stdin.on("end", () => { const pkg = JSON.parse(input); process.stdout.write(pkg.version || ""); });')
+
+                  if [ -n "$PACKAGE_VERSION" ]; then
+                    echo "$PKG_MANAGER install ${PACKAGE_NAME}@${PACKAGE_VERSION}"
+                  else
+                    echo "$PKG_MANAGER install ${PACKAGE_NAME}"
+                  fi
+                done
+                echo "=============================================================================="
+              displayName: 'Display package information'
+              env:
+                RESOLVED_FEED: $(resolvedFeed)
+                PKG_MANAGER: ${{ parameters.packageManager }}
+                PACKAGES_DIR: $(Pipeline.Workspace)/packages
+                COLLECTION_URI: $(System.CollectionUri)

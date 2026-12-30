@@ -1,5 +1,21 @@
 # AGENTS.md
 
+## Repository
+
+Reusable Azure DevOps pipeline templates in `src/`.
+`README.md` documents all templates, parameters, and outputs.
+
+## Template Rules
+
+- Start each template with the header comment: purpose, supported agents, features, parameters, usage example.
+- Put a comment above every parameter and a section comment above every step. Provide defaults where possible.
+- Use Bash only, no PowerShell. Templates must run on Microsoft-hosted and self-hosted Linux agents.
+- Start Bash blocks with `set -e` or `set -euo pipefail`.
+- When you change parameters, output variables, artifact names, or required consumer files, update `README.md` too.
+- Check exact job and artifact names before wiring dependent stages.
+- Run `make format` and `make lint` after changing a template. Fix findings instead of disabling checks.
+- Full template validation only happens in Azure DevOps.
+
 ## Security Guidelines
 
 * Never commit secrets, tokens, certificates, or connection strings.

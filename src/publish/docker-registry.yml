@@ -1,0 +1,347 @@
+# ============================================================
+# Pipeline: docker-publish.yml
+#
+# Purpose:
+#   Loads pre-built Docker image tar archives from pipeline
+#   artifacts, retags them with semantic version tags, and
+#   pushes them to a container registry.
+#
+# Supports:
+#   - Microsoft Hosted Agents
+#   - Self Hosted Agents
+#
+# Features:
+#   - Downloads Docker image tar artifacts from preceding jobs
+#   - Loads images via `docker load`
+#   - Generates semantic version tags, branch tags, and PR tags
+#   - Applies OCI labels to images
+#   - Pushes tagged images to a container registry
+#   - Supports multiple image artifacts in a single job
+#
+# Parameters:
+#   - images (list of { artifactName, imageName })
+#   - registry
+#   - registryServiceConnection
+#   - semver (required)
+#   - dependsOn
+#   - environment
+#   - jobNameSuffix
+#
+# Usage:
+#   jobs:
+#     - template: docker-publish.yml
+#       parameters:
+#         images:
+#           - artifactName: 'docker_api'
+#             imageName: 'my-api'
+#           - artifactName: 'docker_web'
+#             imageName: 'my-web'
+#         registry: 'ghcr.io'
+#         registryServiceConnection: 'ghcr-connection'
+#         version:
+#           core: '1.0.0'
+#           semver: '1.0.0-beta.1'
+#           fullSemver: '1.0.0-beta.1+42'
+#           sha: 'abc123def456'
+#           shortSha: 'abc123d'
+#         dependsOn:
+#           - job_build_dotnet_api
+#           - job_build_spa_web
+#         jobNameSuffix: ''
+# ============================================================
+
+parameters:
+  # List of Docker image artifacts to load and push
+  # Each entry defines:
+  #   - artifactName: pipeline artifact name from the build job (e.g. 'docker_api')
+  #   - imageName: target image name in the registry (e.g. 'my-api')
+  - name: images
+    displayName: 'List of Docker images to publish'
+    type: object
+    default: []
+
+  # Container registry URL (e.g. ghcr.io, myregistry.azurecr.io)
+  - name: registry
+    displayName: 'Container registry URL'
+    type: string
+    default: 'ghcr.io'
+
+  # Azure DevOps Docker Registry service connection name
+  - name: registryServiceConnection
+    displayName: 'Docker Registry service connection name'
+    type: string
+
+  # Version information from version.yml (required)
+  # Expected keys: core, semver, fullSemver, sha, shortSha
+  - name: version
+    displayName: 'Version object'
+    type: object
+    default:
+      core: ''
+      semver: ''
+      fullSemver: ''
+      sha: ''
+      shortSha: ''
+
+  # Default branch name used for the 'latest' tag
+  - name: defaultBranch
+    displayName: 'Default branch name for latest tag'
+    type: string
+    default: 'main'
+
+  # Jobs this job depends on (pass [] for no dependencies)
+  - name: dependsOn
+    displayName: 'Jobs this job depends on'
+    type: object
+    default: []
+
+  # Optional Azure DevOps environment.
+  # Leave empty to run as a normal job. Set to a string environment name,
+  # environment.resourceName, or the full Azure DevOps environment object.
+  - name: environment
+    displayName: 'Azure DevOps environment'
+    type: object
+    default: ''
+
+  # Optional suffix to append to the job name
+  - name: jobNameSuffix
+    displayName: 'Suffix appended to the job name'
+    type: string
+    default: ''
+
+jobs:
+  - deployment: job_docker_publish${{ parameters.jobNameSuffix }}
+    displayName: 'Docker: Publish'
+    dependsOn: ${{ parameters.dependsOn }}
+    ${{ if ne(parameters.environment, '') }}:
+      environment: ${{ parameters.environment }}
+    workspace:
+      clean: all
+
+    variables:
+      semverCore: ${{ parameters.version.core }}
+      semverSemver: ${{ parameters.version.semver }}
+      semverFullSemver: ${{ parameters.version.fullSemver }}
+      semverSha: ${{ parameters.version.sha }}
+      semverShortSha: ${{ parameters.version.shortSha }}
+
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            # ------------------------------------------------------------
+            # Skip Automatic Artifact Download
+            # ------------------------------------------------------------
+            - download: none
+
+            # ------------------------------------------------------------
+            # Validate Version
+            # ------------------------------------------------------------
+            - bash: |
+                set -e
+
+                error=0
+
+                if [ -z "$SEMVER_CORE" ]; then
+                  echo "ERROR: version.core is not set"
+                  error=1
+                else
+                  echo "semver.core: $SEMVER_CORE"
+                fi
+
+                if [ -z "$SEMVER_SEMVER" ]; then
+                  echo "ERROR: version.semver is not set"
+                  error=1
+                else
+                  echo "semver.semver: $SEMVER_SEMVER"
+                fi
+
+                if [ -z "$SEMVER_FULLSEMVER" ]; then
+                  echo "ERROR: version.fullSemver is not set"
+                  error=1
+                else
+                  echo "semver.fullSemver: $SEMVER_FULLSEMVER"
+                fi
+
+                if [ -z "$SEMVER_SHA" ]; then
+                  echo "ERROR: version.sha is not set"
+                  error=1
+                else
+                  echo "semver.sha: $SEMVER_SHA"
+                fi
+
+                if [ -z "$SEMVER_SHORTSHA" ]; then
+                  echo "ERROR: version.shortSha is not set"
+                  error=1
+                else
+                  echo "semver.shortSha: $SEMVER_SHORTSHA"
+                fi
+
+                if [ "$error" -ne 0 ]; then
+                  echo "##[error]Version validation failed. All version fields are required."
+                  exit 1
+                fi
+
+                echo "Version validation passed."
+              displayName: 'Validate version is set'
+              env:
+                SEMVER_CORE: $(semverCore)
+                SEMVER_SEMVER: $(semverSemver)
+                SEMVER_FULLSEMVER: $(semverFullSemver)
+                SEMVER_SHA: $(semverSha)
+                SEMVER_SHORTSHA: $(semverShortSha)
+
+            # ------------------------------------------------------------
+            # Log in to Container Registry
+            # ------------------------------------------------------------
+            - task: Docker@2
+              displayName: 'Log in to container registry'
+              inputs:
+                command: login
+                containerRegistry: ${{ parameters.registryServiceConnection }}
+
+            # ============================================================
+            # Images Loop
+            # Downloads each artifact, loads the tar, retags, and pushes.
+            # ============================================================
+            - ${{ each image in parameters.images }}:
+                # ------------------------------------------------------------
+                # Download artifact: ${{ image.artifactName }}
+                # ------------------------------------------------------------
+                - task: DownloadPipelineArtifact@2
+                  displayName: 'Download artifact: ${{ image.artifactName }}'
+                  inputs:
+                    artifactName: ${{ image.artifactName }}
+                    targetPath: '$(Pipeline.Workspace)/${{ image.artifactName }}'
+
+                # ------------------------------------------------------------
+                # Load, tag, and push: ${{ image.imageName }}
+                # ------------------------------------------------------------
+                - bash: |
+                    set -euo pipefail
+
+                    ARTIFACT_DIR="$(Pipeline.Workspace)/$ARTIFACT_NAME"
+                    REGISTRY="$DOCKER_REGISTRY"
+                    REPO_OWNER="$(echo "$BUILD_REPOSITORY_NAME" | cut -d'/' -f1 | tr '[:upper:]' '[:lower:]')"
+                    IMAGE_BASE="${REGISTRY}/${REPO_OWNER}/${IMAGE_NAME}"
+
+                    echo "=============================================================================="
+                    echo "Processing image: $IMAGE_NAME"
+                    echo "Artifact dir:     $ARTIFACT_DIR"
+                    echo "Image base:       $IMAGE_BASE"
+                    echo "=============================================================================="
+
+                    # Load all tar files from the artifact directory
+                    LOADED_IMAGES=""
+                    for tarfile in "$ARTIFACT_DIR"/*.tar; do
+                      if [ -f "$tarfile" ]; then
+                        echo "Loading: $tarfile"
+                        LOAD_OUTPUT=$(docker load -i "$tarfile")
+                        echo "$LOAD_OUTPUT"
+
+                        # Extract the loaded image reference
+                        LOADED_REF=$(echo "$LOAD_OUTPUT" | grep -oP '(?<=Loaded image: ).*' | head -n 1)
+                        if [ -z "$LOADED_REF" ]; then
+                          LOADED_REF=$(echo "$LOAD_OUTPUT" | grep -oP '(?<=Loaded image ID: ).*' | head -n 1)
+                        fi
+
+                        if [ -n "$LOADED_REF" ]; then
+                          LOADED_IMAGES="$LOADED_REF"
+                          echo "Loaded image reference: $LOADED_REF"
+                        fi
+                      fi
+                    done
+
+                    if [ -z "$LOADED_IMAGES" ]; then
+                      echo "##[error]No Docker images were loaded from artifacts"
+                      exit 1
+                    fi
+
+                    SOURCE_IMAGE="$LOADED_IMAGES"
+                    echo "Source image: $SOURCE_IMAGE"
+
+                    # Build tag list
+                    TAGS=""
+
+                    # Branch and SHA info
+                    BRANCH_NAME="$BUILD_SOURCEBRANCHNAME"
+                    SHORT_SHA="$(echo "$BUILD_SOURCEVERSION" | cut -c1-7)"
+
+                    # latest tag for default branch
+                    if [ "$BRANCH_NAME" = "$DEFAULT_BRANCH" ]; then
+                      TAGS="${IMAGE_BASE}:latest"
+                    fi
+
+                    # Version tags
+                    if [ -n "$SEMVER_CORE" ]; then
+                      TAGS="${TAGS:+${TAGS} }${IMAGE_BASE}:${SEMVER_CORE}"
+                    fi
+                    if [ -n "$SEMVER_SEMVER" ]; then
+                      TAGS="${TAGS:+${TAGS} }${IMAGE_BASE}:${SEMVER_SEMVER}"
+                    fi
+
+                    # Branch-SHA tag
+                    TAGS="${TAGS:+${TAGS} }${IMAGE_BASE}:${BRANCH_NAME}-${SHORT_SHA}"
+
+                    # Branch tag
+                    TAGS="${TAGS:+${TAGS} }${IMAGE_BASE}:${BRANCH_NAME}"
+
+                    # PR tag
+                    if [ "$BUILD_REASON" = "PullRequest" ]; then
+                      PR_NUMBER="$PULL_REQUEST_NUMBER"
+                      TAGS="${TAGS:+${TAGS} }${IMAGE_BASE}:pr-${PR_NUMBER}"
+                    fi
+
+                    echo ""
+                    echo "Generated tags:"
+                    for TAG in $TAGS; do
+                      echo "  - $TAG"
+                    done
+
+                    # Tag and push each tag
+                    for TAG in $TAGS; do
+                      echo "Tagging: $SOURCE_IMAGE -> $TAG"
+                      docker tag "$SOURCE_IMAGE" "$TAG"
+
+                      echo "Pushing: $TAG"
+                      docker push "$TAG"
+                    done
+
+                    echo ""
+                    echo "=============================================================================="
+                    echo "Docker image published: $IMAGE_NAME"
+                    echo "=============================================================================="
+                    echo "Registry:  $REGISTRY"
+                    echo "Image:     $IMAGE_NAME"
+                    echo "Version:   $SEMVER_CORE"
+                    echo ""
+                    echo "Pull command:"
+                    FIRST_TAG=$(echo "$TAGS" | awk '{print $1}')
+                    echo "  docker pull $FIRST_TAG"
+                    echo "=============================================================================="
+                  displayName: 'Load, tag, and push: ${{ image.imageName }}'
+                  env:
+                    ARTIFACT_NAME: ${{ image.artifactName }}
+                    IMAGE_NAME: ${{ image.imageName }}
+                    DOCKER_REGISTRY: ${{ parameters.registry }}
+                    DEFAULT_BRANCH: ${{ parameters.defaultBranch }}
+                    SEMVER_CORE: $(semverCore)
+                    SEMVER_SEMVER: $(semverSemver)
+                    SEMVER_FULLSEMVER: $(semverFullSemver)
+                    SEMVER_SHA: $(semverSha)
+                    SEMVER_SHORTSHA: $(semverShortSha)
+                    BUILD_REPOSITORY_NAME: $(Build.Repository.Name)
+                    BUILD_SOURCEBRANCHNAME: $(Build.SourceBranchName)
+                    BUILD_SOURCEVERSION: $(Build.SourceVersion)
+                    BUILD_REASON: $(Build.Reason)
+                    PULL_REQUEST_NUMBER: $(System.PullRequest.PullRequestNumber)
+
+            # ------------------------------------------------------------
+            # Log out of Container Registry
+            # ------------------------------------------------------------
+            - task: Docker@2
+              displayName: 'Log out of container registry'
+              condition: always()
+              inputs:
+                command: logout
+                containerRegistry: ${{ parameters.registryServiceConnection }}

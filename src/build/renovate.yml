@@ -1,0 +1,388 @@
+# ============================================================
+# Pipeline: renovate.yml
+#
+# Purpose:
+#   Runs self-hosted Renovate for the current Azure DevOps
+#   repository.
+#
+# Supports:
+#   - Microsoft Hosted Agents
+#   - Self Hosted Agents
+#
+# Features:
+#   - Runs Renovate with a configurable Node.js version and package manager
+#   - Uses Azure DevOps platform configuration by default
+#   - Targets only the current repository
+#   - Supports a repository-level Renovate config file such as renovate.json
+#   - Configures Azure Pipelines task update support
+#   - Authenticates to NuGet feeds in the current Azure DevOps Services organization
+#   - Supports an optional GitHub token for release notes and changelogs
+#
+# Parameters:
+#   - nodeVersion
+#   - packageManager (pnpm | npm | yarn | bun)
+#   - renovateVersion
+#   - configFileNames
+#   - onboarding
+#   - requireConfig
+#   - logLevel
+#   - gitUserName
+#   - gitUserEmail
+#   - endpoint
+#   - token
+#   - githubToken
+#   - dependsOn
+#   - jobNameSuffix
+#
+# Usage:
+#   jobs:
+#     - template: src/build/renovate.yml@templates
+#       parameters:
+#         nodeVersion: '22.x'
+#         packageManager: 'npm'
+#         renovateVersion: 'latest'
+#         configFileNames: 'renovate.json'
+#         onboarding: false
+#         requireConfig: 'required'
+#         logLevel: 'info'
+#         token: $(System.AccessToken)
+#         githubToken: $(RenovateGitHubToken)
+#         dependsOn: []
+# ============================================================
+
+parameters:
+  # Node.js version used to run Renovate
+  - name: nodeVersion
+    displayName: 'Node.js version'
+    type: string
+    default: '22.x'
+
+  # Package manager to use for executing Renovate.
+  # Ignored when package.json contains a packageManager field.
+  # Supported values: pnpm, npm, yarn, bun
+  - name: packageManager
+    displayName: 'Package manager'
+    type: string
+    default: 'npm'
+    values:
+      - pnpm
+      - npm
+      - yarn
+      - bun
+
+  # Renovate package version to execute with the resolved package manager
+  - name: renovateVersion
+    displayName: 'Renovate version'
+    type: string
+    default: 'latest'
+
+  # Repository-level Renovate config file names.
+  # Use a comma-separated value for multiple names, e.g. 'renovate.json,.github/renovate.json'
+  - name: configFileNames
+    displayName: 'Repository Renovate config file names'
+    type: string
+    default: 'renovate.json'
+
+  # Create an onboarding PR when no repository config exists.
+  # Set requireConfig to 'ignored' if onboarding should be used without an existing config.
+  - name: onboarding
+    displayName: 'Enable Renovate onboarding'
+    type: boolean
+    default: false
+
+  # Renovate requireConfig behavior: required, optional, or ignored.
+  - name: requireConfig
+    displayName: 'Require repository Renovate config'
+    type: string
+    default: 'required'
+    values:
+      - required
+      - optional
+      - ignored
+
+  # Renovate log level
+  - name: logLevel
+    displayName: 'Renovate log level'
+    type: string
+    default: 'info'
+    values:
+      - fatal
+      - error
+      - warn
+      - info
+      - debug
+      - trace
+
+  # Git commit user name used by Renovate
+  - name: gitUserName
+    displayName: 'Git user name'
+    type: string
+    default: 'Renovate Bot'
+
+  # Git commit user email used by Renovate
+  - name: gitUserEmail
+    displayName: 'Git user email'
+    type: string
+    default: 'renovate@noreply.local'
+
+  # Azure DevOps organization/collection endpoint
+  - name: endpoint
+    displayName: 'Azure DevOps endpoint'
+    type: string
+    default: '$(System.CollectionUri)'
+
+  # Azure DevOps token. Usually $(System.AccessToken).
+  - name: token
+    displayName: 'Azure DevOps token'
+    type: string
+    default: '$(System.AccessToken)'
+
+  # Optional GitHub.com token for release notes and changelogs.
+  # Pass a secret pipeline variable reference, e.g. $(RenovateGitHubToken).
+  - name: githubToken
+    displayName: 'GitHub token for release notes'
+    type: string
+    default: ''
+
+  # Jobs this job depends on (pass [] for no dependencies)
+  - name: dependsOn
+    displayName: 'Jobs this job depends on'
+    type: object
+    default: []
+
+  # Optional suffix to append to the job name (e.g. '_daily' -> job_run_renovate_daily)
+  - name: jobNameSuffix
+    displayName: 'Suffix appended to the job name'
+    type: string
+    default: ''
+
+jobs:
+  - job: job_run_renovate${{ parameters.jobNameSuffix }}
+    displayName: 'Renovate: Run'
+    dependsOn: ${{ parameters.dependsOn }}
+    workspace:
+      clean: all
+
+    steps:
+      # ------------------------------------------------------------
+      # Checkout Source
+      # Required so Renovate can read repository configuration.
+      # ------------------------------------------------------------
+      - checkout: self
+        fetchDepth: 0
+
+      # ------------------------------------------------------------
+      # Setup Node.js
+      # ------------------------------------------------------------
+      - task: UseNode@1
+        displayName: 'Setup Node.js'
+        inputs:
+          version: ${{ parameters.nodeVersion }}
+
+      # ------------------------------------------------------------
+      # Resolve Package Manager
+      # Uses package.json packageManager when present; otherwise falls
+      # back to the template parameter.
+      # ------------------------------------------------------------
+      - bash: |
+          set -euo pipefail
+
+          PACKAGE_JSON="$(Build.SourcesDirectory)/package.json"
+          PARAM_PACKAGE_MANAGER="$PACKAGE_MANAGER"
+          RESOLVED_SPEC=""
+
+          if [ -f "$PACKAGE_JSON" ]; then
+            RESOLVED_SPEC=$(node -e "
+              const fs = require('fs');
+              const packageJsonPath = process.argv[1];
+              const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
+              process.stdout.write(packageJson.packageManager || '');
+            " "$PACKAGE_JSON")
+          fi
+
+          if [ -n "$RESOLVED_SPEC" ]; then
+            RESOLVED_MANAGER="${RESOLVED_SPEC%%@*}"
+            echo "Resolved package manager from package.json: $RESOLVED_SPEC"
+            echo "Template packageManager parameter ignored: $PARAM_PACKAGE_MANAGER"
+          else
+            RESOLVED_MANAGER="$PARAM_PACKAGE_MANAGER"
+            RESOLVED_SPEC="$PARAM_PACKAGE_MANAGER"
+            echo "No packageManager field found in package.json. Using template parameter: $RESOLVED_MANAGER"
+          fi
+
+          case "$RESOLVED_MANAGER" in
+            pnpm)
+              if [ "$RESOLVED_SPEC" = "pnpm" ]; then
+                RESOLVED_SPEC="pnpm@latest"
+              fi
+              ;;
+            yarn)
+              if [ "$RESOLVED_SPEC" = "yarn" ]; then
+                RESOLVED_SPEC="yarn@stable"
+              fi
+              ;;
+            npm|bun)
+              ;;
+            *)
+              echo "##[error]Unsupported package manager: $RESOLVED_MANAGER"
+              echo "Supported values: pnpm, npm, yarn, bun"
+              exit 1
+              ;;
+          esac
+
+          echo "##vso[task.setvariable variable=resolvedPackageManager]$RESOLVED_MANAGER"
+          echo "##vso[task.setvariable variable=resolvedPackageManagerSpec]$RESOLVED_SPEC"
+        displayName: 'Resolve package manager'
+        env:
+          PACKAGE_MANAGER: ${{ parameters.packageManager }}
+
+      # ------------------------------------------------------------
+      # Setup Package Manager
+      # Installs and activates the resolved package manager.
+      # ------------------------------------------------------------
+      - bash: |
+          set -euo pipefail
+
+          case "$PKG_MANAGER" in
+            pnpm)
+              corepack enable
+              corepack prepare "$PKG_MANAGER_SPEC" --activate
+              pnpm --version
+              ;;
+            npm)
+              if [ "$PKG_MANAGER_SPEC" != "npm" ]; then
+                npm install -g "$PKG_MANAGER_SPEC"
+              else
+                echo "npm is bundled with Node.js; verifying installation"
+              fi
+              npm --version
+              ;;
+            yarn)
+              corepack enable
+              corepack prepare "$PKG_MANAGER_SPEC" --activate
+              yarn --version
+              ;;
+            bun)
+              curl -fsSL https://bun.sh/install | bash
+              export BUN_INSTALL="$HOME/.bun"
+              export PATH="$BUN_INSTALL/bin:$PATH"
+
+              echo "##vso[task.prependpath]$BUN_INSTALL/bin"
+
+              bun --version
+              ;;
+            *)
+              echo "##[error]Unsupported package manager: $PKG_MANAGER"
+              exit 1
+              ;;
+          esac
+        displayName: 'Setup package manager'
+        env:
+          PKG_MANAGER: $(resolvedPackageManager)
+          PKG_MANAGER_SPEC: $(resolvedPackageManagerSpec)
+
+      # ------------------------------------------------------------
+      # Create Renovate Bot/Admin Config
+      # ------------------------------------------------------------
+      - bash: |
+          set -euo pipefail
+
+          CONFIG_PATH="$(Agent.TempDirectory)/renovate.config.js"
+
+          cat > "$CONFIG_PATH" <<'EOF'
+          const currentProject = process.env.SYSTEM_TEAMPROJECT;
+          const currentRepository = process.env.BUILD_REPOSITORY_NAME;
+          const repositories = [`${currentProject}/${currentRepository}`];
+          const endpoint = new URL(process.env.RENOVATE_ENDPOINT);
+          const organization = endpoint.pathname.split('/').filter(Boolean)[0];
+          const nugetHostRules = endpoint.hostname === 'dev.azure.com' && organization
+            ? [{
+                hostType: 'nuget',
+                matchHost: `https://pkgs.dev.azure.com/${organization}/`,
+                username: 'AzureDevOps',
+                password: process.env.RENOVATE_TOKEN,
+              }]
+            : [];
+
+          module.exports = {
+            endpoint: process.env.RENOVATE_ENDPOINT,
+            platform: 'azure',
+            onboarding: process.env.RENOVATE_ONBOARDING === 'true',
+            requireConfig: process.env.RENOVATE_REQUIRE_CONFIG,
+            configFileNames: process.env.RENOVATE_CONFIG_FILE_NAMES.split(',').map((name) => name.trim()).filter(Boolean),
+            repositories,
+            hostRules: [
+              ...nugetHostRules,
+              {
+                matchHost: 'https://dev.azure.com/',
+                hostType: 'azure-pipelines-tasks',
+              },
+            ],
+            packageRules: [
+              {
+                matchDatasources: ['azure-pipelines-tasks'],
+                extractVersion: '^(?<version>\\d+)',
+              },
+            ],
+          };
+          EOF
+
+          echo "##vso[task.setvariable variable=renovateConfigFile]$CONFIG_PATH"
+        displayName: 'Create Renovate config'
+        env:
+          ${{ if eq(parameters.onboarding, true) }}:
+            RENOVATE_ONBOARDING: 'true'
+          ${{ else }}:
+            RENOVATE_ONBOARDING: 'false'
+          RENOVATE_REQUIRE_CONFIG: ${{ parameters.requireConfig }}
+          RENOVATE_CONFIG_FILE_NAMES: ${{ parameters.configFileNames }}
+          RENOVATE_ENDPOINT: ${{ parameters.endpoint }}
+          RENOVATE_TOKEN: ${{ parameters.token }}
+
+      # ------------------------------------------------------------
+      # Run Renovate
+      # System.AccessToken must be enabled for scripts in the Azure
+      # DevOps pipeline settings when using the default token.
+      # ------------------------------------------------------------
+      - bash: |
+          set -euo pipefail
+
+          git config --global user.email "$GIT_USER_EMAIL"
+          git config --global user.name "$GIT_USER_NAME"
+
+          case "$PKG_MANAGER" in
+            pnpm)
+              pnpm dlx "renovate@$RENOVATE_VERSION"
+              ;;
+            npm)
+              npx --yes "renovate@$RENOVATE_VERSION"
+              ;;
+            yarn)
+              yarn dlx "renovate@$RENOVATE_VERSION"
+              ;;
+            bun)
+              bunx "renovate@$RENOVATE_VERSION"
+              ;;
+            *)
+              echo "##[error]Unsupported package manager: $PKG_MANAGER"
+              exit 1
+              ;;
+          esac
+        displayName: 'Run Renovate'
+        env:
+          GIT_USER_EMAIL: ${{ parameters.gitUserEmail }}
+          GIT_USER_NAME: ${{ parameters.gitUserName }}
+          PKG_MANAGER: $(resolvedPackageManager)
+          RENOVATE_CONFIG_FILE: $(renovateConfigFile)
+          ${{ if eq(parameters.onboarding, true) }}:
+            RENOVATE_ONBOARDING: 'true'
+          ${{ else }}:
+            RENOVATE_ONBOARDING: 'false'
+          RENOVATE_REQUIRE_CONFIG: ${{ parameters.requireConfig }}
+          RENOVATE_CONFIG_FILE_NAMES: ${{ parameters.configFileNames }}
+          RENOVATE_ENDPOINT: ${{ parameters.endpoint }}
+          RENOVATE_TOKEN: ${{ parameters.token }}
+          RENOVATE_VERSION: ${{ parameters.renovateVersion }}
+          ${{ if ne(parameters.githubToken, '') }}:
+            RENOVATE_GITHUB_COM_TOKEN: ${{ parameters.githubToken }}
+          LOG_LEVEL: ${{ parameters.logLevel }}

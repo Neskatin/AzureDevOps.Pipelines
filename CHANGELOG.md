@@ -1,22 +1,19 @@
-# Change Log - Blueprint.Common
+# Change Log - AzureDevOps.Pipelines
 
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
-## [Unreleased] - yyyy-mm-dd
-
-Here we write upgrading notes for brands. It's a team effort to make them as
-straightforward as possible.
+## [Unreleased]
 
 ### Added
 
-- [PROJECTNAME-XXXX](http://tickets.projectname.com/browse/PROJECTNAME-XXXX)
-  MINOR Ticket title goes here.
-- [PROJECTNAME-YYYY](http://tickets.projectname.com/browse/PROJECTNAME-YYYY)
-  PATCH Ticket title goes here.
+- Azure DevOps templates for versioning, .NET and JavaScript builds, Renovate, package and Docker publishing,
+  package promotion, repository tagging, and deployment, migrated from the previous Azure DevOps repository.
+- `make format` and `make lint` for formatting and checking the templates.
 
 ### Changed
 
-### Fixed
+- Templates are referenced with `type: github` and a GitHub service connection.
+- The default `gitUserEmail` in `src/build/renovate.yml` is `renovate@noreply.local`.

@@ -44,14 +44,6 @@
   // Branch naming convention
   "branchPrefix": "renovate/",
 
-  // blueprint:start
-  // The template keeps its workflows disabled (*.yml.disabled); update them anyway.
-  // setup.sh removes this block.
-  "github-actions": {
-    "managerFilePatterns": ["/^\\.github/workflows/.+\\.yml\\.disabled$/"]
-  },
-  // blueprint:end
-
   // Major updates are not grouped, so each one gets its own PR
   "packageRules": [
     {

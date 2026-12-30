@@ -1,0 +1,289 @@
+# ============================================================
+# Pipeline: promot_azure_artifacts.yml
+#
+# Purpose:
+#   Promotes existing Azure Artifacts package versions to a
+#   target feed view.
+#
+# Supports:
+#   - Microsoft Hosted Agents
+#   - Self Hosted Agents
+#
+# Features:
+#   - Promotes NuGet and NPM package versions
+#   - Supports organization-scoped and project-scoped feeds
+#   - Uses the pipeline OAuth token; no service connection required
+#   - Supports multiple package versions in a single job
+#
+# Parameters:
+#   - feedName
+#   - viewName
+#   - packages (list of { type, name, version })
+#   - dependsOn
+#   - environment
+#   - jobNameSuffix
+#
+# Notes:
+#   - The pipeline job must have permission to access the feed and
+#     promote package versions to the target view.
+#   - Ensure scripts can access the pipeline OAuth token so
+#     $(System.AccessToken) is available to the job.
+#
+# Usage:
+#   jobs:
+#     - template: promot-azure-artifacts.yml
+#       parameters:
+#         feedName: 'MyProject/MyFeed'
+#         viewName: 'Release'
+#         packages:
+#           - type: nuget
+#             name: 'My.Library'
+#             version: '1.0.0'
+#           - type: npm
+#             name: '@myorg/my-lib'
+#             version: '1.0.0'
+#         dependsOn: []
+#         jobNameSuffix: '_release'
+# ============================================================
+
+parameters:
+  # Azure Artifacts feed name.
+  # Organization-scoped: 'FeedName'
+  # Project-scoped: 'ProjectName/FeedName'
+  - name: feedName
+    displayName: 'Azure Artifacts feed name'
+    type: string
+    default: '$(System.TeamProject)/$(Build.Repository.Name)'
+
+  # Target Azure Artifacts view name (for example: Prerelease, Release)
+  - name: viewName
+    displayName: 'Target Azure Artifacts view name'
+    type: string
+    default: 'Release'
+
+  # Package versions to promote.
+  # Each entry defines:
+  #   - type: nuget | npm
+  #   - name: package name (for example, My.Library or @myorg/my-lib)
+  #   - version: package version to promote
+  - name: packages
+    displayName: 'Package versions to promote'
+    type: object
+    default: []
+
+  # Jobs this job depends on (pass [] for no dependencies)
+  - name: dependsOn
+    displayName: 'Jobs this job depends on'
+    type: object
+    default: []
+
+  # Optional Azure DevOps environment.
+  # Leave empty to run as a normal job. Set to a string environment name,
+  # environment.resourceName, or the full Azure DevOps environment object.
+  - name: environment
+    displayName: 'Azure DevOps environment'
+    type: object
+    default: ''
+
+  # Optional suffix to append to the job name (e.g. '_service_a' -> job_promote_artifacts_service_a)
+  - name: jobNameSuffix
+    displayName: 'Suffix appended to the job name'
+    type: string
+    default: ''
+
+jobs:
+  - deployment: job_promote_artifacts${{ parameters.jobNameSuffix }}
+    displayName: 'Azure Artifacts: Promote to View'
+    dependsOn: ${{ parameters.dependsOn }}
+    ${{ if ne(parameters.environment, '') }}:
+      environment: ${{ parameters.environment }}
+    workspace:
+      clean: all
+
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            # ------------------------------------------------------------
+            # Skip Automatic Artifact Download
+            # ------------------------------------------------------------
+            - download: none
+
+            # ------------------------------------------------------------
+            # Skip Source Checkout (not needed for promotion)
+            # ------------------------------------------------------------
+            - checkout: none
+
+            # ------------------------------------------------------------
+            # Validate Package List
+            # ------------------------------------------------------------
+            - ${{ if eq(length(parameters.packages), 0) }}:
+                - bash: |
+                    set -e
+
+                    echo "##[error]No packages were configured for promotion. Add at least one entry to the packages parameter."
+                    exit 1
+                  displayName: 'Validate packages are configured'
+
+            # ============================================================
+            # Packages Loop
+            # Promotes each configured package version to the target view.
+            # ============================================================
+            - ${{ each package in parameters.packages }}:
+                # ------------------------------------------------------------
+                # Promote: ${{ package.name }} ${{ package.version }}
+                # ------------------------------------------------------------
+                - bash: |
+                    set -euo pipefail
+
+                    urlencode() {
+                      local value="$1"
+                      local encoded=""
+                      local i
+                      local char
+
+                      for (( i = 0; i < ${#value}; i++ )); do
+                        char="${value:i:1}"
+                        case "$char" in
+                          [a-zA-Z0-9.~_-])
+                            encoded+="$char"
+                            ;;
+                          *)
+                            printf -v encoded '%s%%%02X' "$encoded" "'$char"
+                            ;;
+                        esac
+                      done
+
+                      printf '%s' "$encoded"
+                    }
+
+                    require_value() {
+                      local name="$1"
+                      local value="$2"
+
+                      if [ -z "$value" ]; then
+                        echo "##[error]$name is required."
+                        exit 1
+                      fi
+                    }
+
+                    require_value "feedName" "$FEED_NAME"
+                    require_value "viewName" "$VIEW_NAME"
+                    require_value "package.type" "$PACKAGE_TYPE"
+                    require_value "package.name" "$PACKAGE_NAME"
+                    require_value "package.version" "$PACKAGE_VERSION"
+                    require_value "System.AccessToken" "$SYSTEM_ACCESSTOKEN"
+
+                    COLLECTION="${COLLECTION_URI%/}"
+                    FEEDS_ORG=$(echo "$COLLECTION" | sed 's|https://dev.azure.com/|https://feeds.dev.azure.com/|')
+                    FEED="$FEED_NAME"
+
+                    ENCODED_PACKAGE_NAME=$(urlencode "$PACKAGE_NAME")
+                    ENCODED_PACKAGE_VERSION=$(urlencode "$PACKAGE_VERSION")
+
+                    case "$PACKAGE_TYPE" in
+                      nuget|NuGet)
+                        PROTOCOL_PATH="nuget/packages"
+                        ;;
+                      npm|NPM)
+                        PROTOCOL_PATH="npm/packages"
+                        ;;
+                      *)
+                        echo "##[error]Unsupported package type: $PACKAGE_TYPE. Supported values: nuget, npm."
+                        exit 1
+                        ;;
+                    esac
+
+                    case "$FEED" in
+                      */*/*|/*|*/)
+                        echo "##[error]Invalid feedName '$FEED'. Use 'FeedName' for an organization-scoped feed or 'ProjectName/FeedName' for a project-scoped feed."
+                        exit 1
+                        ;;
+                      */*)
+                        PROJECT="${FEED%%/*}"
+                        FEED_ID="${FEED#*/}"
+                        ENCODED_PROJECT=$(urlencode "$PROJECT")
+                        ENCODED_FEED_ID=$(urlencode "$FEED_ID")
+                        API_URL="${FEEDS_ORG}/${ENCODED_PROJECT}/_apis/packaging/Feeds/${ENCODED_FEED_ID}/${PROTOCOL_PATH}/${ENCODED_PACKAGE_NAME}/versions/${ENCODED_PACKAGE_VERSION}?api-version=7.1-preview.1"
+                        SCOPE_LABEL="project ($PROJECT)"
+                        ;;
+                      *)
+                        FEED_ID="$FEED"
+                        ENCODED_FEED_ID=$(urlencode "$FEED_ID")
+                        API_URL="${FEEDS_ORG}/_apis/packaging/Feeds/${ENCODED_FEED_ID}/${PROTOCOL_PATH}/${ENCODED_PACKAGE_NAME}/versions/${ENCODED_PACKAGE_VERSION}?api-version=7.1-preview.1"
+                        SCOPE_LABEL="organization"
+                        ;;
+                    esac
+
+                    PAYLOAD=$(printf '{"views":{"op":"add","path":"/views/-","value":"%s"}}' "$VIEW_NAME")
+
+                    echo "=============================================================================="
+                    echo "Promoting Azure Artifacts package"
+                    echo "=============================================================================="
+                    echo "Feed:    $FEED"
+                    echo "Scope:   $SCOPE_LABEL"
+                    echo "Type:    $PACKAGE_TYPE"
+                    echo "Package: $PACKAGE_NAME"
+                    echo "Version: $PACKAGE_VERSION"
+                    echo "View:    $VIEW_NAME"
+                    echo "=============================================================================="
+
+                    RESPONSE_FILE="$(mktemp)"
+                    HTTP_STATUS=$(curl \
+                      --silent \
+                      --show-error \
+                      --request PATCH \
+                      --header "Authorization: Bearer ${SYSTEM_ACCESSTOKEN}" \
+                      --header "Content-Type: application/json" \
+                      --data "$PAYLOAD" \
+                      --output "$RESPONSE_FILE" \
+                      --write-out "%{http_code}" \
+                      "$API_URL")
+
+                    if [ "$HTTP_STATUS" -lt 200 ] || [ "$HTTP_STATUS" -ge 300 ]; then
+                      echo "##[error]Package promotion failed with HTTP $HTTP_STATUS"
+                      cat "$RESPONSE_FILE"
+                      exit 1
+                    fi
+
+                    echo "Successfully promoted $PACKAGE_NAME@$PACKAGE_VERSION to view '$VIEW_NAME'."
+                  displayName: 'Promote ${{ package.type }} package: ${{ package.name }}'
+                  env:
+                    COLLECTION_URI: $(System.CollectionUri)
+                    SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+                    FEED_NAME: '${{ parameters.feedName }}'
+                    VIEW_NAME: '${{ parameters.viewName }}'
+                    PACKAGE_TYPE: '${{ package.type }}'
+                    PACKAGE_NAME: '${{ package.name }}'
+                    PACKAGE_VERSION: '${{ package.version }}'
+
+            # ------------------------------------------------------------
+            # Display Promotion Information
+            # ------------------------------------------------------------
+            - bash: |
+                set -e
+
+                COLLECTION="${COLLECTION_URI%/}"
+                FEED="$FEED_NAME"
+
+                if [[ "$FEED" == */* ]]; then
+                  PROJECT="${FEED%%/*}"
+                  FEED_ID="${FEED#*/}"
+                  FEED_UI_URL="${COLLECTION}/${PROJECT}/_artifacts/feed/${FEED_ID}@${VIEW_NAME}"
+                else
+                  FEED_ID="$FEED"
+                  FEED_UI_URL="${COLLECTION}/_artifacts/feed/${FEED_ID}@${VIEW_NAME}"
+                fi
+
+                echo ""
+                echo "=============================================================================="
+                echo "Azure Artifacts Promotion Complete"
+                echo "=============================================================================="
+                echo "Feed view:"
+                echo "$FEED_UI_URL"
+                echo "=============================================================================="
+              displayName: 'Display promotion information'
+              env:
+                COLLECTION_URI: $(System.CollectionUri)
+                FEED_NAME: '${{ parameters.feedName }}'
+                VIEW_NAME: '${{ parameters.viewName }}'

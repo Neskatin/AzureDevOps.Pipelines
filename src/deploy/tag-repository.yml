@@ -1,0 +1,419 @@
+# ============================================================
+# Pipeline: tag-repository.yml
+#
+# Purpose:
+#   Creates and pushes one or more Git tags to the repository.
+#   Uses semantic version information passed via parameters.
+#   Supports annotated tags with release notes and metadata.
+#   Supports multiple tags per run (e.g., nuget-version, npm-version).
+#   Supports custom tags with no version (e.g., 'latest', 'stable').
+#
+# Supports:
+#   - Microsoft Hosted Agents
+#   - Self Hosted Agents
+#
+# Features:
+#   - Creates annotated or lightweight Git tags
+#   - Supports force-overwrite of existing tags
+#   - Embeds version and build metadata in annotated tags
+#   - Supports multiple version tags in a single run
+#   - Supports custom static tags without version suffix
+#
+# Parameters:
+#   - tags (list of tag definitions, each with prefix, useVersionCore, annotated, force, customTag)
+#   - semver (required for version-based tags)
+#   - dependsOn
+#   - environment
+#   - jobNameSuffix
+#
+# Usage:
+#   jobs:
+#     - template: tag-repository.yml
+#       parameters:
+#         tags:
+#           - prefix: 'nuget-v'
+#             useVersionCore: true
+#             annotated: true
+#             force: false
+#           - prefix: 'npm-v'
+#             useVersionCore: false
+#             annotated: true
+#             force: false
+#           - customTag: 'latest'
+#             annotated: false
+#             force: true
+#           - customTag: 'stable'
+#             annotated: true
+#             force: true
+#         version:
+#           core: '1.0.0'
+#           semver: '1.0.0-beta.1'
+#           fullSemver: '1.0.0-beta.1+42'
+#           sha: 'abc123def456'
+#           shortSha: 'abc123d'
+#         dependsOn: ['job_calculate_version']
+#         jobNameSuffix: '_service_a'
+# ============================================================
+
+parameters:
+  # List of tags to create. Each entry supports:
+  #   - prefix:          Tag prefix (e.g., 'nuget-v', 'npm-v'). Used with version-based tags.
+  #   - useVersionCore:  Use core version (true) or semver (false). Ignored when customTag is set.
+  #   - annotated:       Create annotated tag with message (true/false)
+  #   - force:           Overwrite existing tag (true/false)
+  #   - customTag:       A static tag name with no version (e.g., 'latest', 'stable'). Overrides prefix/useVersionCore.
+  - name: tags
+    displayName: 'List of tag definitions'
+    type: object
+    default:
+      - prefix: 'v'
+        useVersionCore: true
+        annotated: true
+        force: false
+
+  # Version information from version.yml (required for version-based tags)
+  # Expected keys: core, semver, fullSemver, sha, shortSha
+  - name: version
+    displayName: 'Version object'
+    type: object
+    default:
+      core: ''
+      semver: ''
+      fullSemver: ''
+      sha: ''
+      shortSha: ''
+
+  # Jobs this job depends on (pass [] for no dependencies)
+  - name: dependsOn
+    displayName: 'Jobs this job depends on'
+    type: object
+    default: []
+
+  # Optional Azure DevOps environment.
+  # Leave empty to run as a normal job. Set to a string environment name,
+  # environment.resourceName, or the full Azure DevOps environment object.
+  - name: environment
+    displayName: 'Azure DevOps environment'
+    type: object
+    default: ''
+
+  # Optional suffix to append to the job name (e.g. '_service_a' → job_tag_repository_service_a)
+  - name: jobNameSuffix
+    displayName: 'Suffix appended to the job name'
+    type: string
+    default: ''
+
+jobs:
+  - deployment: job_tag_repository${{ parameters.jobNameSuffix }}
+    displayName: 'Git: Tag Repository'
+    dependsOn: ${{ parameters.dependsOn }}
+    ${{ if ne(parameters.environment, '') }}:
+      environment: ${{ parameters.environment }}
+    workspace:
+      clean: all
+
+    variables:
+      semverCore: ${{ parameters.version.core }}
+      semverSemver: ${{ parameters.version.semver }}
+      semverFullSemver: ${{ parameters.version.fullSemver }}
+      semverSha: ${{ parameters.version.sha }}
+      semverShortSha: ${{ parameters.version.shortSha }}
+
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            # ------------------------------------------------------------
+            # Skip Automatic Artifact Download
+            # ------------------------------------------------------------
+            - download: none
+
+            # ------------------------------------------------------------
+            # Checkout Repository (full history for tagging)
+            # ------------------------------------------------------------
+            - checkout: self
+              fetchDepth: 0
+              persistCredentials: true
+              displayName: 'Checkout repository (full history)'
+
+            # ------------------------------------------------------------
+            # Configure Git
+            # ------------------------------------------------------------
+            - bash: |
+                set -e
+                git config user.name "Azure DevOps Pipeline"
+                git config user.email "azuredevops@noreply.dev.azure.com"
+              displayName: 'Configure Git'
+
+            # ------------------------------------------------------------
+            # Fetch all existing tags once
+            # ------------------------------------------------------------
+            - bash: |
+                set -e
+                git fetch --tags
+              displayName: 'Fetch remote tags'
+
+            # ------------------------------------------------------------
+            # Create and push each tag (loop over tag definitions)
+            # ------------------------------------------------------------
+            - ${{ each tag in parameters.tags }}:
+                # ------------------------------------------------------------
+                # Determine Tag Name: ${{ coalesce(tag.customTag, tag.prefix) }}
+                # ------------------------------------------------------------
+                - bash: |
+                    set -e
+
+                    CUSTOM_TAG="$TAG_CUSTOM"
+
+                    if [ -n "$CUSTOM_TAG" ]; then
+                      TAG_NAME="$CUSTOM_TAG"
+                      echo "Using custom tag (no version): $TAG_NAME"
+                    else
+                      if [ "$USE_VERSION_CORE" == "True" ]; then
+                        VERSION="$SEMVER_CORE"
+                        echo "Using VERSION_CORE: $VERSION"
+                      else
+                        VERSION="$SEMVER_SEMVER"
+                        echo "Using VERSION_SEMVER: $VERSION"
+                      fi
+
+                      TAG_NAME="${TAG_PREFIX}${VERSION}"
+                    fi
+
+                    echo "Tag name: $TAG_NAME"
+                    echo "##vso[task.setvariable variable=CURRENT_TAG_NAME]$TAG_NAME"
+                    echo "##vso[task.setvariable variable=CURRENT_IS_CUSTOM]$([ -n "$CUSTOM_TAG" ] && echo true || echo false)"
+                  displayName: 'Determine tag name (${{ coalesce(tag.customTag, tag.prefix) }})'
+                  env:
+                    SEMVER_CORE: $(semverCore)
+                    SEMVER_SEMVER: $(semverSemver)
+                    USE_VERSION_CORE: ${{ coalesce(tag.useVersionCore, 'false') }}
+                    TAG_PREFIX: ${{ coalesce(tag.prefix, '') }}
+                    TAG_CUSTOM: ${{ coalesce(tag.customTag, '') }}
+
+                # ------------------------------------------------------------
+                # Validate Version for Tag: ${{ coalesce(tag.customTag, tag.prefix) }}
+                # (only runs for version-based tags)
+                # ------------------------------------------------------------
+                - ${{ if eq(coalesce(tag.customTag, ''), '') }}:
+                    - bash: |
+                        set -e
+
+                        error=0
+
+                        if [ -z "$SEMVER_CORE" ]; then
+                          echo "ERROR: version.core is not set"
+                          error=1
+                        else
+                          echo "semver.core: $SEMVER_CORE"
+                        fi
+
+                        if [ -z "$SEMVER_SEMVER" ]; then
+                          echo "ERROR: version.semver is not set"
+                          error=1
+                        else
+                          echo "semver.semver: $SEMVER_SEMVER"
+                        fi
+
+                        if [ -z "$SEMVER_FULLSEMVER" ]; then
+                          echo "ERROR: version.fullSemver is not set"
+                          error=1
+                        else
+                          echo "semver.fullSemver: $SEMVER_FULLSEMVER"
+                        fi
+
+                        if [ -z "$SEMVER_SHA" ]; then
+                          echo "ERROR: version.sha is not set"
+                          error=1
+                        else
+                          echo "semver.sha: $SEMVER_SHA"
+                        fi
+
+                        if [ -z "$SEMVER_SHORTSHA" ]; then
+                          echo "ERROR: version.shortSha is not set"
+                          error=1
+                        else
+                          echo "semver.shortSha: $SEMVER_SHORTSHA"
+                        fi
+
+                        if [ "$error" -ne 0 ]; then
+                          echo "##[error]Version validation failed. All version fields are required for version-based tags."
+                          exit 1
+                        fi
+
+                        echo "Version validation passed for tag prefix '$TAG_PREFIX'."
+                      displayName: 'Validate version (${{ tag.prefix }})'
+                      env:
+                        SEMVER_CORE: $(semverCore)
+                        SEMVER_SEMVER: $(semverSemver)
+                        SEMVER_FULLSEMVER: $(semverFullSemver)
+                        SEMVER_SHA: $(semverSha)
+                        SEMVER_SHORTSHA: $(semverShortSha)
+                        TAG_PREFIX: ${{ tag.prefix }}
+
+                # ------------------------------------------------------------
+                # Check if Tag Already Exists: ${{ coalesce(tag.customTag, tag.prefix) }}
+                # ------------------------------------------------------------
+                - bash: |
+                    set -e
+
+                    TAG_NAME="$(CURRENT_TAG_NAME)"
+
+                    if git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
+                      echo "Tag '$TAG_NAME' already exists"
+                      echo "##vso[task.setvariable variable=CURRENT_TAG_EXISTS]true"
+
+                      if [ "$FORCE" == "True" ]; then
+                        echo "Force mode enabled - tag will be overwritten"
+                      else
+                        echo "##[error]Tag '$TAG_NAME' already exists and force mode is disabled"
+                        exit 1
+                      fi
+                    else
+                      echo "Tag '$TAG_NAME' does not exist"
+                      echo "##vso[task.setvariable variable=CURRENT_TAG_EXISTS]false"
+                    fi
+                  displayName: 'Check if tag exists (${{ coalesce(tag.customTag, tag.prefix) }})'
+                  env:
+                    FORCE: ${{ tag.force }}
+
+                # ------------------------------------------------------------
+                # Create Git Tag: ${{ coalesce(tag.customTag, tag.prefix) }}
+                # ------------------------------------------------------------
+                - bash: |
+                    set -e
+
+                    TAG_NAME="$(CURRENT_TAG_NAME)"
+                    IS_CUSTOM="$(CURRENT_IS_CUSTOM)"
+                    echo "Creating tag: $TAG_NAME"
+
+                    # Delete existing tag if force mode
+                    if [ "$(CURRENT_TAG_EXISTS)" == "true" ] && [ "$FORCE" == "True" ]; then
+                      echo "Deleting existing tag locally..."
+                      git tag -d "$TAG_NAME" || true
+                      echo "Deleting existing tag remotely..."
+                      git push origin ":refs/tags/$TAG_NAME" || true
+                    fi
+
+                    # Create tag
+                    if [ "$ANNOTATED" == "True" ]; then
+                      echo "Creating annotated tag..."
+
+                      if [ "$IS_CUSTOM" == "true" ]; then
+                        MESSAGE="Tag $TAG_NAME
+
+                    Build Information:
+                    - Branch: $(Build.SourceBranchName)
+                    - Pipeline: $(Build.DefinitionName)
+                    - Build ID: $(Build.BuildId)
+                    - Build Number: $(Build.BuildNumber)
+                    - Requested By: $(Build.RequestedFor)
+                    - Timestamp: $(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+                    Repository: $(Build.Repository.Name)
+                    Commit: $(Build.SourceVersion)"
+                      else
+                        MESSAGE="Release $TAG_NAME
+
+                    Version Information:
+                    - Core Version: $SEMVER_CORE
+                    - SemVer: $SEMVER_SEMVER
+                    - Full SemVer: $SEMVER_FULLSEMVER
+                    - Commit SHA: $SEMVER_SHA
+                    - Short SHA: $SEMVER_SHORTSHA
+
+                    Build Information:
+                    - Branch: $(Build.SourceBranchName)
+                    - Pipeline: $(Build.DefinitionName)
+                    - Build ID: $(Build.BuildId)
+                    - Build Number: $(Build.BuildNumber)
+                    - Requested By: $(Build.RequestedFor)
+                    - Timestamp: $(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+                    Repository: $(Build.Repository.Name)
+                    Commit: $(Build.SourceVersion)"
+                      fi
+
+                      git tag -a "$TAG_NAME" -m "$MESSAGE"
+                    else
+                      echo "Creating lightweight tag..."
+                      git tag "$TAG_NAME"
+                    fi
+
+                    # Verify tag was created
+                    if git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
+                      echo "Tag '$TAG_NAME' created successfully"
+                    else
+                      echo "##[error]Failed to create tag '$TAG_NAME'"
+                      exit 1
+                    fi
+                  displayName: 'Create Git tag (${{ coalesce(tag.customTag, tag.prefix) }})'
+                  env:
+                    SEMVER_CORE: $(semverCore)
+                    SEMVER_SEMVER: $(semverSemver)
+                    SEMVER_FULLSEMVER: $(semverFullSemver)
+                    SEMVER_SHA: $(semverSha)
+                    SEMVER_SHORTSHA: $(semverShortSha)
+                    FORCE: ${{ tag.force }}
+                    ANNOTATED: ${{ tag.annotated }}
+
+                # ------------------------------------------------------------
+                # Push Tag to Remote: ${{ coalesce(tag.customTag, tag.prefix) }}
+                # ------------------------------------------------------------
+                - bash: |
+                    set -e
+
+                    TAG_NAME="$(CURRENT_TAG_NAME)"
+                    echo "Pushing tag to remote: $TAG_NAME"
+
+                    if [ "$FORCE" == "True" ]; then
+                      git push origin "$TAG_NAME" --force
+                    else
+                      git push origin "$TAG_NAME"
+                    fi
+
+                    echo "Tag '$TAG_NAME' pushed successfully"
+                  displayName: 'Push tag to remote (${{ coalesce(tag.customTag, tag.prefix) }})'
+                  env:
+                    FORCE: ${{ tag.force }}
+
+                # ------------------------------------------------------------
+                # Display Tag Information: ${{ coalesce(tag.customTag, tag.prefix) }}
+                # ------------------------------------------------------------
+                - bash: |
+                    set -e
+
+                    TAG_NAME="$(CURRENT_TAG_NAME)"
+                    IS_CUSTOM="$(CURRENT_IS_CUSTOM)"
+
+                    echo ""
+                    echo "=============================================================================="
+                    echo "Git Tag Information"
+                    echo "=============================================================================="
+                    echo "Tag Name:     $TAG_NAME"
+                    if [ "$ANNOTATED" == "True" ]; then
+                      echo "Tag Type:     Annotated"
+                    else
+                      echo "Tag Type:     Lightweight"
+                    fi
+                    if [ "$IS_CUSTOM" == "true" ]; then
+                      echo "Tag Kind:     Custom (no version)"
+                    else
+                      echo "Version Core: $SEMVER_CORE"
+                      echo "Version Sem:  $SEMVER_SEMVER"
+                      echo "Commit SHA:   $SEMVER_SHA"
+                    fi
+                    echo ""
+
+                    git show "$TAG_NAME" --no-patch
+
+                    echo ""
+                    echo "=============================================================================="
+                    echo "Tag '$TAG_NAME' completed"
+                    echo "=============================================================================="
+                  displayName: 'Display tag information (${{ coalesce(tag.customTag, tag.prefix) }})'
+                  env:
+                    SEMVER_CORE: $(semverCore)
+                    SEMVER_SEMVER: $(semverSemver)
+                    SEMVER_SHA: $(semverSha)
+                    ANNOTATED: ${{ tag.annotated }}

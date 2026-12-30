@@ -1,0 +1,354 @@
+# =============================================================================
+# Pipeline Template: build-version.yml
+#
+# Purpose:
+#   Calculates a version from the Azure DevOps run name or GitVersion.
+#   Designed to be referenced as a job template from other pipelines.
+#
+# Supports:
+#   - Microsoft Hosted Agents
+#   - Self Hosted Agents
+#
+# Features:
+#   - Full git history checkout for accurate versioning
+#   - Uses global.json when present, otherwise installs the latest active .NET SDK
+#   - Uses dotnet-tools.json when present, otherwise installs the latest dotnet-gitversion
+#   - Parses GitVersion JSON output in a single invocation
+#   - Sets output variables for downstream jobs/stages
+#
+# Parameters:
+#   - rootDirectory
+#   - config
+#   - versionSource (runName, semver)
+#   - dependsOn
+#   - jobNameSuffix
+#
+# Outputs (via 'version' step in 'job_calculate_version' job):
+#   - VERSION_CORE          — Package-safe three-part version (e.g. 1.2.3 or 20260925.2.0)
+#   - VERSION_SEMVER        — Display/tag version (e.g. 1.2.3-beta.1 or 20260925.2)
+#   - VERSION_FULLSEMVER    — Full version (e.g. 1.2.3-beta.1+4 or 20260925.2)
+#   - VERSION_SHA           — Full Git SHA
+#   - VERSION_SHORTSHA      — Short Git SHA
+#   - VERSION_ASSEMBLY      — Four numeric parts for .NET assemblies
+#   - VERSION_SEMVER_RELEASE — Release-ready version (with or without pre-release tag)
+#
+# Usage:
+#   jobs:
+#     - template: build-version.yml
+#       parameters:
+#         rootDirectory: '.'
+#         config: 'GitVersion.yml'
+#         dependsOn: []
+#         jobNameSuffix: '_service_a'
+#
+#   Consuming outputs in a downstream job:
+#     - job: Publish
+#       dependsOn: job_calculate_version_service_a
+#       variables:
+#         version: $[ dependencies.job_calculate_version_service_a.outputs['version.VERSION_SEMVER_RELEASE'] ]
+# =============================================================================
+
+parameters:
+  # Default Azure Pipelines run number is yyyyMMdd.revision.
+  - name: versionSource
+    displayName: 'Version source'
+    type: string
+    default: 'runName'
+    values:
+      - runName
+      - semver
+
+  # Directory containing the .NET project/solution
+  - name: rootDirectory
+    displayName: 'Root directory of the .NET project'
+    type: string
+    default: '.'
+
+  # GitVersion configuration file
+  - name: config
+    displayName: 'GitVersion configuration file path'
+    type: string
+    default: 'GitVersion.yml'
+
+  # Jobs this job depends on (pass [] for no dependencies)
+  - name: dependsOn
+    displayName: 'Jobs this job depends on'
+    type: object
+    default: []
+
+  # Optional suffix to append to the job name (e.g. '_service_a' → job_calculate_version_service_a)
+  - name: jobNameSuffix
+    displayName: 'Suffix appended to the job name'
+    type: string
+    default: ''
+
+jobs:
+  - job: job_calculate_version${{ parameters.jobNameSuffix }}
+    displayName: 'Calculate Version'
+    dependsOn: ${{ parameters.dependsOn }}
+    workspace:
+      clean: all
+
+    steps:
+      # -----------------------------------------------------------------
+      # Checkout repository with full history for GitVersion
+      # -----------------------------------------------------------------
+      - checkout: self
+        fetchDepth: 0
+        displayName: 'Checkout repository (full history)'
+
+      # -----------------------------------------------------------------
+      # Resolve Azure Pipelines run name and its package/assembly forms
+      # -----------------------------------------------------------------
+      - ${{ if eq(parameters.versionSource, 'runName') }}:
+          - bash: |
+              set -euo pipefail
+
+              if [[ ! "$RUN_NAME" =~ ^([0-9]{4})([0-9]{2})([0-9]{2})\.([0-9]+)$ ]]; then
+                echo "##[error]Run name must be yyyyMMdd.revision: $RUN_NAME"
+                exit 1
+              fi
+              year=${BASH_REMATCH[1]}
+              month=$((10#${BASH_REMATCH[2]}))
+              day=$((10#${BASH_REMATCH[3]}))
+              revision=$((10#${BASH_REMATCH[4]}))
+              if [[ "$(date -d "${year}-${month}-${day}" +%Y%m%d)" != "${RUN_NAME:0:8}" ]] || (( revision < 1 || revision > 65534 )); then
+                echo "##[error]Run name has an invalid date or revision: $RUN_NAME"
+                exit 1
+              fi
+              if [[ ! "$SOURCE_SHA" =~ ^[[:xdigit:]]{7,}$ ]]; then
+                echo "##[error]Build.SourceVersion must be a Git SHA."
+                exit 1
+              fi
+              core="${RUN_NAME}.0"
+              assembly="${year}.${month}.${day}.${revision}"
+              echo "##vso[task.setvariable variable=VERSION_CORE;isOutput=true]$core"
+              echo "##vso[task.setvariable variable=VERSION_SEMVER;isOutput=true]$RUN_NAME"
+              echo "##vso[task.setvariable variable=VERSION_FULLSEMVER;isOutput=true]$RUN_NAME"
+              echo "##vso[task.setvariable variable=VERSION_SHA;isOutput=true]$SOURCE_SHA"
+              echo "##vso[task.setvariable variable=VERSION_SHORTSHA;isOutput=true]${SOURCE_SHA:0:7}"
+              echo "##vso[task.setvariable variable=VERSION_ASSEMBLY;isOutput=true]$assembly"
+              echo "##vso[task.setvariable variable=VERSION_SEMVER_RELEASE;isOutput=true]$RUN_NAME"
+
+              echo ""
+              echo "=============================================================================="
+              echo "Version Summary"
+              echo "=============================================================================="
+              echo "Core Version:     $core"
+              echo "SemVer:           $RUN_NAME"
+              echo "Full SemVer:      $RUN_NAME"
+              echo "Assembly Version: $assembly"
+              echo "Release Version:  $RUN_NAME"
+              echo "Git SHA:          $SOURCE_SHA"
+              echo "Short SHA:        ${SOURCE_SHA:0:7}"
+              echo "=============================================================================="
+            name: version
+            displayName: 'Resolve version from pipeline run name'
+            env:
+              RUN_NAME: $(Build.BuildNumber)
+              SOURCE_SHA: $(Build.SourceVersion)
+
+      # -----------------------------------------------------------------
+      # GitVersion steps are included only for semantic versioning
+      # -----------------------------------------------------------------
+      - ${{ if eq(parameters.versionSource, 'semver') }}:
+          # -----------------------------------------------------------------
+          # Detect SDK and local tool configuration
+          # -----------------------------------------------------------------
+          - bash: |
+              set -e
+
+              if [ -f "global.json" ]; then
+                echo "global.json found. Using repository-pinned .NET SDK."
+                echo "##vso[task.setvariable variable=HAS_GLOBAL_JSON]true"
+              else
+                echo "global.json not found. Using latest supported .NET SDK."
+                echo "##vso[task.setvariable variable=HAS_GLOBAL_JSON]false"
+              fi
+
+              if [ -f ".config/dotnet-tools.json" ]; then
+                echo ".config/dotnet-tools.json found. Using repository-pinned local tools."
+                echo "##vso[task.setvariable variable=HAS_DOTNET_TOOLS_JSON]true"
+                echo "##vso[task.setvariable variable=DOTNET_TOOL_MANIFEST].config/dotnet-tools.json"
+              elif [ -f "dotnet-tools.json" ]; then
+                echo "dotnet-tools.json found in the working directory. Using repository-pinned local tools."
+                echo "##vso[task.setvariable variable=HAS_DOTNET_TOOLS_JSON]true"
+                echo "##vso[task.setvariable variable=DOTNET_TOOL_MANIFEST]dotnet-tools.json"
+              else
+                echo "No dotnet-tools.json found. Installing latest dotnet-gitversion."
+                echo "##vso[task.setvariable variable=HAS_DOTNET_TOOLS_JSON]false"
+              fi
+            displayName: 'Detect .NET SDK and tool configuration'
+            workingDirectory: ${{ parameters.rootDirectory }}
+
+          # -----------------------------------------------------------------
+          # Setup .NET SDK from global.json when available
+          # -----------------------------------------------------------------
+          - task: UseDotNet@2
+            displayName: 'Setup .NET SDK from global.json'
+            condition: and(succeeded(), eq(variables['HAS_GLOBAL_JSON'], 'true'))
+            inputs:
+              useGlobalJson: true
+              workingDirectory: ${{ parameters.rootDirectory }}
+
+          # -----------------------------------------------------------------
+          # Resolve latest active .NET SDK when global.json is absent
+          # -----------------------------------------------------------------
+          - bash: |
+              set -e
+
+              releaseIndexUrl="https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json"
+              echo "Resolving latest active .NET SDK from: $releaseIndexUrl"
+
+              latestSdk=$(
+                curl -fsSL "$releaseIndexUrl" |
+                jq -r '
+                  [
+                    ."releases-index"[]
+                    | select(."support-phase" == "active")
+                    | select(."latest-sdk" != null and ."latest-sdk" != "")
+                  ]
+                  | sort_by(."channel-version" | split(".") | map(tonumber))
+                  | last
+                  | ."latest-sdk"
+                '
+              )
+
+              if [ -z "$latestSdk" ] || [ "$latestSdk" = "null" ]; then
+                echo "##[error]Could not resolve the latest active .NET SDK version."
+                exit 1
+              fi
+
+              echo "Latest active .NET SDK: $latestSdk"
+              echo "##vso[task.setvariable variable=DOTNET_SDK_VERSION]$latestSdk"
+            displayName: 'Resolve latest active .NET SDK'
+            condition: and(succeeded(), eq(variables['HAS_GLOBAL_JSON'], 'false'))
+            workingDirectory: ${{ parameters.rootDirectory }}
+
+          # -----------------------------------------------------------------
+          # Setup latest active .NET SDK when global.json is absent
+          # -----------------------------------------------------------------
+          - task: UseDotNet@2
+            displayName: 'Setup latest .NET SDK'
+            condition: and(succeeded(), eq(variables['HAS_GLOBAL_JSON'], 'false'))
+            inputs:
+              packageType: 'sdk'
+              version: '$(DOTNET_SDK_VERSION)'
+
+          # -----------------------------------------------------------------
+          # Restore .NET local tools (includes GitVersion)
+          # -----------------------------------------------------------------
+          - bash: |
+              set -e
+
+              gitVersionPackageId=$(
+                jq -r '
+                  .tools
+                  | to_entries[]
+                  | select((.value.commands // []) | index("dotnet-gitversion"))
+                  | .key
+                ' "$DOTNET_TOOL_MANIFEST" |
+                head -n 1
+              )
+
+              if [ -z "$gitVersionPackageId" ] || [ "$gitVersionPackageId" = "null" ]; then
+                echo "##[error]No tool with command dotnet-gitversion is listed in $DOTNET_TOOL_MANIFEST. Please add it with: dotnet tool install GitVersion.Tool --tool-manifest $DOTNET_TOOL_MANIFEST"
+                exit 1
+              fi
+
+              gitVersionToolVersion=$(jq -r --arg packageId "$gitVersionPackageId" '.tools[$packageId].version' "$DOTNET_TOOL_MANIFEST")
+              if [ -z "$gitVersionToolVersion" ] || [ "$gitVersionToolVersion" = "null" ]; then
+                echo "##[error]$gitVersionPackageId in $DOTNET_TOOL_MANIFEST does not declare a version."
+                exit 1
+              fi
+
+              echo "Restoring .NET local tools..."
+              dotnet tool restore --tool-manifest "$DOTNET_TOOL_MANIFEST"
+
+              toolPath="$(Agent.TempDirectory)/dotnet-gitversion"
+              echo "Installing $gitVersionPackageId $gitVersionToolVersion to: $toolPath"
+              dotnet tool install "$gitVersionPackageId" --tool-path "$toolPath" --version "$gitVersionToolVersion"
+
+              echo "##vso[task.prependpath]$toolPath"
+              echo "##vso[task.setvariable variable=GITVERSION_COMMAND]dotnet-gitversion"
+            displayName: 'Install manifest dotnet-gitversion'
+            condition: and(succeeded(), eq(variables['HAS_DOTNET_TOOLS_JSON'], 'true'))
+            workingDirectory: ${{ parameters.rootDirectory }}
+
+          # -----------------------------------------------------------------
+          # Install latest GitVersion when no local tool manifest is available
+          # -----------------------------------------------------------------
+          - bash: |
+              set -e
+
+              toolPath="$(Agent.TempDirectory)/dotnet-gitversion"
+              echo "Installing latest dotnet-gitversion to: $toolPath"
+              dotnet tool install GitVersion.Tool --tool-path "$toolPath"
+
+              echo "##vso[task.prependpath]$toolPath"
+              echo "##vso[task.setvariable variable=GITVERSION_COMMAND]dotnet-gitversion"
+            displayName: 'Install latest dotnet-gitversion'
+            condition: and(succeeded(), eq(variables['HAS_DOTNET_TOOLS_JSON'], 'false'))
+            workingDirectory: ${{ parameters.rootDirectory }}
+
+          # -----------------------------------------------------------------
+          # Calculate semantic version with GitVersion (single invocation)
+          # -----------------------------------------------------------------
+          - bash: |
+              set -e
+
+              echo "Running GitVersion with config: ${{ parameters.config }}"
+
+              # Single GitVersion invocation — capture JSON output
+              output=$($GITVERSION_COMMAND /config '${{ parameters.config }}')
+
+              echo "GitVersion JSON output:"
+              echo "$output"
+              echo ""
+
+              # Parse version components from JSON
+              branchName=$(echo "$output" | jq -r '.BranchName')
+              semver=$(echo "$output" | jq -r '.SemVer')
+              fullsemver=$(echo "$output" | jq -r '.FullSemVer')
+              sha=$(echo "$output" | jq -r '.Sha')
+              shortsha=$(echo "$output" | jq -r '.ShortSha')
+              majorMinorPatch=$(echo "$output" | jq -r '.MajorMinorPatch')
+              preReleaseTagWithDash=$(echo "$output" | jq -r '.PreReleaseTagWithDash')
+
+              # Calculate release version (with or without pre-release tag)
+              if [ "$branchName" != "main" ] && [ "$branchName" != "master" ]; then
+                semverRelease="${majorMinorPatch}${preReleaseTagWithDash}"
+                echo "Non-main branch detected: $branchName"
+                echo "Using pre-release version: $semverRelease"
+              else
+                semverRelease="$majorMinorPatch"
+                echo "Main branch detected: $branchName"
+                echo "Using release version: $semverRelease"
+              fi
+
+              # Set output variables for downstream jobs/stages
+              echo "##vso[task.setvariable variable=VERSION_CORE;isOutput=true]$majorMinorPatch"
+              echo "##vso[task.setvariable variable=VERSION_SEMVER;isOutput=true]$semver"
+              echo "##vso[task.setvariable variable=VERSION_FULLSEMVER;isOutput=true]$fullsemver"
+              echo "##vso[task.setvariable variable=VERSION_SHA;isOutput=true]$sha"
+              echo "##vso[task.setvariable variable=VERSION_SHORTSHA;isOutput=true]$shortsha"
+              echo "##vso[task.setvariable variable=VERSION_ASSEMBLY;isOutput=true]$majorMinorPatch.0"
+              echo "##vso[task.setvariable variable=VERSION_SEMVER_RELEASE;isOutput=true]$semverRelease"
+
+              # Display calculated versions
+              echo ""
+              echo "=============================================================================="
+              echo "Version Summary"
+              echo "=============================================================================="
+              echo "Branch Name:      $branchName"
+              echo "Core Version:     $majorMinorPatch"
+              echo "SemVer:           $semver"
+              echo "Full SemVer:      $fullsemver"
+              echo "Assembly Version: $majorMinorPatch.0"
+              echo "Release Version:  $semverRelease"
+              echo "Git SHA:          $sha"
+              echo "Short SHA:        $shortsha"
+              echo "=============================================================================="
+            displayName: 'Calculate semantic version with GitVersion'
+            name: version
+            workingDirectory: ${{ parameters.rootDirectory }}

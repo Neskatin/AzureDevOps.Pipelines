@@ -1,0 +1,346 @@
+# ============================================================
+# Pipeline: nuget_azure_artifacts.yml
+#
+# Purpose:
+#   Downloads NuGet package artifacts from a previous build
+#   stage and publishes them to an Azure Artifacts feed.
+#   Supports both main and symbol packages (.snupkg).
+#
+# Supports:
+#   - Microsoft Hosted Agents
+#   - Self Hosted Agents
+#
+# Features:
+#   - Downloads NuGet packages from a prior pipeline stage
+#   - Validates package presence before publishing
+#   - Publishes main and symbol packages to Azure Artifacts
+#   - Supports skipping duplicate packages
+#   - Defaults to the repository-named feed in the current project
+#   - Supports organization-scoped and project-scoped feeds
+#
+# Parameters:
+#   - artifactName
+#   - skipDuplicate
+#   - feedName
+#   - dotnetVersion
+#   - dependsOn
+#   - environment
+#   - jobNameSuffix
+#
+# Notes:
+#   - feedName defaults to the current project and repository name,
+#     matching the feed convention used in dotnet.yml.
+#     Use 'FeedName' for an organization-scoped feed or
+#     'ProjectName/FeedName' for a project-scoped feed.
+#
+# Usage:
+#   jobs:
+#     - template: nuget_azure_artifacts.yml
+#       parameters:
+#         artifactName: 'nuget-packages'
+#         skipDuplicate: true
+#         feedName: 'MyCustomFeed'
+#         dotnetVersion: '8.x'
+#         dependsOn: ['job_build_nuget']
+#         jobNameSuffix: '_service_a'
+# ============================================================
+
+parameters:
+  # Artifact name to download (from a previous build stage/pipeline)
+  - name: artifactName
+    displayName: 'Artifact name containing NuGet packages'
+    type: string
+    default: 'nuget-packages'
+
+  # Enable/disable skipping duplicate packages
+  - name: skipDuplicate
+    displayName: 'Skip pushing duplicate packages'
+    type: boolean
+    default: true
+
+  # Azure Artifacts feed name.
+  # Organization-scoped: 'FeedName'
+  # Project-scoped: 'ProjectName/FeedName'
+  # Defaults to the repository-named feed in the current project.
+  - name: feedName
+    displayName: 'Azure Artifacts feed name'
+    type: string
+    default: '$(System.TeamProject)/$(Build.Repository.Name)'
+
+  # .NET SDK version to install (used because this job has no repo checkout)
+  - name: dotnetVersion
+    displayName: '.NET SDK version'
+    type: string
+    default: '8.x'
+
+  # Jobs this job depends on (pass [] for no dependencies)
+  - name: dependsOn
+    displayName: 'Jobs this job depends on'
+    type: object
+    default: []
+
+  # Optional Azure DevOps environment.
+  # Leave empty to run as a normal job. Set to a string environment name,
+  # environment.resourceName, or the full Azure DevOps environment object.
+  - name: environment
+    displayName: 'Azure DevOps environment'
+    type: object
+    default: ''
+
+  # Optional suffix to append to the job name (e.g. '_service_a' → job_publish_nuget_service_a)
+  - name: jobNameSuffix
+    displayName: 'Suffix appended to the job name'
+    type: string
+    default: ''
+
+jobs:
+  - deployment: job_publish_nuget${{ parameters.jobNameSuffix }}
+    displayName: 'NuGet: Publish to Azure Artifacts'
+    dependsOn: ${{ parameters.dependsOn }}
+    ${{ if ne(parameters.environment, '') }}:
+      environment: ${{ parameters.environment }}
+    workspace:
+      clean: all
+
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            # ------------------------------------------------------------
+            # Skip Automatic Artifact Download
+            # ------------------------------------------------------------
+            - download: none
+
+            # ------------------------------------------------------------
+            # Skip Source Checkout (not needed for publishing)
+            # ------------------------------------------------------------
+            - checkout: none
+
+            # ------------------------------------------------------------
+            # Download NuGet Package Artifacts
+            # ------------------------------------------------------------
+            - task: DownloadPipelineArtifact@2
+              displayName: 'Download NuGet packages'
+              inputs:
+                artifactName: ${{ parameters.artifactName }}
+                targetPath: '$(Pipeline.Workspace)/packages'
+
+            # ------------------------------------------------------------
+            # Resolve and Validate Feed Name
+            # Aligns with dotnet.yml which uses Build.Repository.Name
+            # as the default Azure Artifacts feed name.
+            # ------------------------------------------------------------
+            - bash: |
+                set -e
+
+                ARTIFACTS_ORG=$(echo "${COLLECTION_URI%/}" | sed 's|https://dev.azure.com/|https://pkgs.dev.azure.com/|')
+                FEED="$RAW_FEED_NAME"
+
+                if [ -z "$FEED" ]; then
+                  echo "##[error]Feed name is empty. Provide a feedName parameter or ensure Build.Repository.Name is set."
+                  exit 1
+                fi
+
+                case "$FEED" in
+                  */*/*|/*|*/)
+                    echo "##[error]Invalid feedName '$FEED'. Use 'FeedName' for an organization-scoped feed or 'ProjectName/FeedName' for a project-scoped feed."
+                    exit 1
+                    ;;
+                  */*)
+                    PROJECT="${FEED%%/*}"
+                    FEED_NAME="${FEED#*/}"
+                    FEED_URL="${ARTIFACTS_ORG}/${PROJECT}/_packaging/${FEED_NAME}/nuget/v3/index.json"
+                    ;;
+                  *)
+                    FEED_NAME="$FEED"
+                    FEED_URL="${ARTIFACTS_ORG}/_packaging/${FEED_NAME}/nuget/v3/index.json"
+                    ;;
+                esac
+
+                if ! echo "$FEED_URL" | grep -qiE '^https://.*/(nuget|v[0-9])/'; then
+                  echo "##[error]Constructed feed URL does not look like a valid NuGet feed URL: $FEED_URL"
+                  exit 1
+                fi
+
+                echo "Resolved feed:      $FEED"
+                echo "Resolved feed URL:  $FEED_URL"
+                echo "##vso[task.setvariable variable=RESOLVED_FEED_NAME]$FEED"
+                echo "##vso[task.setvariable variable=RESOLVED_FEED_URL]$FEED_URL"
+              displayName: 'Resolve and validate feed'
+              env:
+                RAW_FEED_NAME: ${{ parameters.feedName }}
+                COLLECTION_URI: $(System.CollectionUri)
+
+            # ------------------------------------------------------------
+            # List Downloaded Packages
+            # ------------------------------------------------------------
+            - bash: |
+                set -e
+
+                echo "=============================================================================="
+                echo "Downloaded NuGet Packages"
+                echo "=============================================================================="
+                find $(Pipeline.Workspace)/packages -name "*.nupkg" -type f | while read -r package; do
+                  echo "Package: $(basename "$package")"
+                  echo "   Size: $(du -h "$package" | cut -f1)"
+                done
+                echo "=============================================================================="
+              displayName: 'List downloaded packages'
+
+            # ------------------------------------------------------------
+            # Validate Package Count
+            # ------------------------------------------------------------
+            - bash: |
+                set -e
+
+                PACKAGE_COUNT=$(find $(Pipeline.Workspace)/packages -name "*.nupkg" -not -name "*.snupkg" | wc -l)
+
+                if [ "$PACKAGE_COUNT" -eq 0 ]; then
+                  echo "##[error]No NuGet packages found to publish"
+                  exit 1
+                fi
+
+                echo "Found $PACKAGE_COUNT NuGet package(s) to publish"
+              displayName: 'Validate packages exist'
+
+            # ------------------------------------------------------------
+            # Setup .NET SDK
+            # ------------------------------------------------------------
+            - task: UseDotNet@2
+              displayName: 'Setup .NET SDK'
+              inputs:
+                packageType: 'sdk'
+                version: ${{ parameters.dotnetVersion }}
+
+            # ------------------------------------------------------------
+            # Authenticate with Azure Artifacts
+            # ------------------------------------------------------------
+            - task: NuGetAuthenticate@1
+              displayName: 'Authenticate with Azure Artifacts'
+
+            # ------------------------------------------------------------
+            # Publish Main Packages to Azure Artifacts
+            # ------------------------------------------------------------
+            - bash: |
+                set -e
+
+                echo "Publishing NuGet packages to Azure Artifacts..."
+
+                FEED_URL="$RESOLVED_FEED_URL"
+
+                find $(Pipeline.Workspace)/packages -name "*.nupkg" -not -name "*.snupkg" -type f | while read -r package; do
+                  PACKAGE_NAME=$(basename "$package")
+                  echo ""
+                  echo "Publishing: $PACKAGE_NAME"
+
+                  PUSH_CMD="dotnet nuget push \"$package\" --source \"$FEED_URL\" --api-key az"
+
+                  if [ "$SKIP_DUPLICATE" = "True" ]; then
+                    PUSH_CMD="$PUSH_CMD --skip-duplicate"
+                  fi
+
+                  if eval "$PUSH_CMD"; then
+                    echo "Successfully published: $PACKAGE_NAME"
+                  else
+                    EXIT_CODE=$?
+                    if [ "$SKIP_DUPLICATE" = "True" ]; then
+                      echo "##[warning]Package may already exist (skipped): $PACKAGE_NAME"
+                    else
+                      echo "##[error]Failed to publish: $PACKAGE_NAME"
+                      exit $EXIT_CODE
+                    fi
+                  fi
+                done
+
+                echo ""
+                echo "=============================================================================="
+                echo "Package publishing complete"
+                echo "=============================================================================="
+              displayName: 'Publish packages to Azure Artifacts'
+              env:
+                RESOLVED_FEED_URL: $(RESOLVED_FEED_URL)
+                SKIP_DUPLICATE: ${{ parameters.skipDuplicate }}
+
+            # ------------------------------------------------------------
+            # Publish Symbol Packages (if any exist)
+            # ------------------------------------------------------------
+            - bash: |
+                set -e
+
+                SYMBOL_COUNT=$(find $(Pipeline.Workspace)/packages -name "*.snupkg" -type f | wc -l)
+
+                if [ "$SYMBOL_COUNT" -eq 0 ]; then
+                  echo "No symbol packages found - skipping."
+                  exit 0
+                fi
+
+                echo "Publishing $SYMBOL_COUNT symbol package(s) to Azure Artifacts..."
+
+                FEED_URL="$RESOLVED_FEED_URL"
+
+                find $(Pipeline.Workspace)/packages -name "*.snupkg" -type f | while read -r package; do
+                  PACKAGE_NAME=$(basename "$package")
+                  echo ""
+                  echo "Publishing symbols: $PACKAGE_NAME"
+
+                  PUSH_CMD="dotnet nuget push \"$package\" --source \"$FEED_URL\" --api-key az"
+
+                  if [ "$SKIP_DUPLICATE" = "True" ]; then
+                    PUSH_CMD="$PUSH_CMD --skip-duplicate"
+                  fi
+
+                  if eval "$PUSH_CMD"; then
+                    echo "Successfully published symbols: $PACKAGE_NAME"
+                  else
+                    EXIT_CODE=$?
+                    if [ "$SKIP_DUPLICATE" = "True" ]; then
+                      echo "##[warning]Symbol package may already exist (skipped): $PACKAGE_NAME"
+                    else
+                      echo "##[error]Failed to publish symbols: $PACKAGE_NAME"
+                      exit $EXIT_CODE
+                    fi
+                  fi
+                done
+
+                echo ""
+                echo "=============================================================================="
+                echo "Symbol package publishing complete"
+                echo "=============================================================================="
+              displayName: 'Publish symbol packages to Azure Artifacts'
+              env:
+                RESOLVED_FEED_URL: $(RESOLVED_FEED_URL)
+                SKIP_DUPLICATE: ${{ parameters.skipDuplicate }}
+
+            # ------------------------------------------------------------
+            # Display Published Package Information
+            # ------------------------------------------------------------
+            - bash: |
+                set -e
+
+                AZURE_DEVOPS_ORG="${COLLECTION_URI%/}"
+                FEED="$RESOLVED_FEED_NAME"
+
+                if [[ "$FEED" == */* ]]; then
+                  PROJECT="${FEED%%/*}"
+                  FEED_NAME="${FEED#*/}"
+                  FEED_UI_URL="${AZURE_DEVOPS_ORG}/${PROJECT}/_artifacts/feed/${FEED_NAME}"
+                else
+                  FEED_NAME="$FEED"
+                  FEED_UI_URL="${AZURE_DEVOPS_ORG}/_artifacts/feed/${FEED_NAME}"
+                fi
+
+                echo ""
+                echo "=============================================================================="
+                echo "Published Packages"
+                echo "=============================================================================="
+                echo "View your packages in Azure Artifacts:"
+                echo "$FEED_UI_URL"
+                echo ""
+                echo "To consume these packages, add this feed in your nuget.config:"
+                echo "<add key=\"$RESOLVED_FEED_NAME\" value=\"$RESOLVED_FEED_URL\" />"
+                echo "=============================================================================="
+              displayName: 'Display package information'
+              env:
+                COLLECTION_URI: $(System.CollectionUri)
+                RESOLVED_FEED_NAME: $(RESOLVED_FEED_NAME)
+                RESOLVED_FEED_URL: $(RESOLVED_FEED_URL)

@@ -1,0 +1,1097 @@
+# ============================================================
+# Pipeline: javascript.yml
+#
+# Purpose:
+#   Builds, lints, tests, and publishes Javascript projects.
+#   Supports multiple package managers: pnpm, npm, yarn, bun.
+#   Uses Azure Artifacts for NPM feed authentication.
+#
+# Supports:
+#   - Microsoft Hosted Agents
+#   - Self Hosted Agents
+#
+# Features:
+#   - Installs dependencies via package.json packageManager when present, otherwise selected package manager
+#   - Runs linting and license validation
+#   - Runs unit tests and publishes test results with code coverage
+#   - Downloads and copies optional pre-build artifacts
+#   - Stamps semantic version into package.json, version.json, and HTML files
+#   - Publishes build artifacts with multiple publish modes (standard, zip, docker, npm)
+#   - Publishes resolved Node.js and package manager versions as output variables
+#   - Validates Azure Artifacts .npmrc configuration
+#
+# Parameters:
+#   - rootDirectory
+#   - packageManager (pnpm | npm | yarn | bun)
+#   - lint
+#   - test
+#   - npmAudit (enabled, mode, failBuild, level)
+#   - preBuildArtifacts (list of { artifactName, sourcePath?, targetPath?, contents?, cleanTargetFolder?, overWrite? })
+#   - publishTargets (list of { mode, outputPath?, packageName? })
+#   - publishArtifacts
+#   - version (required when publishing artifacts from publishTargets)
+#   - artifactsFeed
+#   - dependsOn
+#   - jobNameSuffix
+#
+# Usage:
+#   jobs:
+#     - template: javascript.yml
+#       parameters:
+#         rootDirectory: '.'
+#         artifactsFeed: 'MyProject/MyFeed'
+#         packageManager: 'pnpm'
+#         lint: true
+#         test: true
+#         npmAudit:
+#           enabled: true
+#           mode: direct
+#           failBuild: false
+#           level: high
+#         preBuildArtifacts:
+#           - artifactName: 'shared-assets'
+#             sourcePath: 'browser'
+#             targetPath: 'src/assets'
+#             contents: '**/*'
+#         publishTargets:
+#           - mode: standard
+#             outputPath: 'dist/my-app'
+#           - mode: zip
+#             outputPath: 'dist/my-app'
+#           - mode: docker
+#             outputPath: 'dist/my-app'
+#             dockerfile: 'docker/Dockerfile.prod'
+#             additionalFiles:
+#               - 'nginx/default.conf'
+#               - 'config/startup.sh'
+#           - mode: npm
+#             packageName: '@myorg/my-lib'
+#         publishArtifacts: true
+#         version:
+#           core: '1.0.0'
+#           semver: '1.0.0-beta.1'
+#           fullSemver: '1.0.0-beta.1+42'
+#           sha: 'abc123def456'
+#           shortSha: 'abc123d'
+#         artifactsFeed: 'my-npm-feed'
+#         dependsOn: []
+#         jobNameSuffix: '_web'
+# ============================================================
+
+parameters:
+  # Directory containing the project
+  - name: rootDirectory
+    displayName: 'Root directory of the project'
+    type: string
+    default: '.'
+
+  # Azure Artifacts feed used for package installation.
+  # Organization-scoped: 'FeedName'
+  # Project-scoped: 'ProjectName/FeedName'
+  - name: artifactsFeed
+    displayName: 'Azure Artifacts feed'
+    type: string
+    default: '$(System.TeamProject)/$(Build.Repository.Name)'
+
+  # Package manager to use for installing dependencies and running scripts.
+  # Ignored when package.json contains a packageManager field.
+  # Supported values: pnpm, npm, yarn, bun
+  - name: packageManager
+    displayName: 'Package manager'
+    type: string
+    default: 'pnpm'
+    values:
+      - pnpm
+      - npm
+      - yarn
+      - bun
+
+  # Enable/disable code linting and license checks
+  - name: lint
+    displayName: 'Run linting and license validation'
+    type: boolean
+    default: true
+
+  # Enable/disable unit tests execution
+  - name: test
+    displayName: 'Run unit tests'
+    type: boolean
+    default: true
+
+  # NPM vulnerability audit settings
+  # Controls whether and how npm audit performs security auditing.
+  #   - enabled:   Enable or disable NPM audit after install
+  #   - mode:      Audit scope — 'direct' (direct dependencies only) or 'all' (including transitive)
+  #   - failBuild: Treat audit findings as errors and fail the build
+  #   - level:     Minimum severity to report — 'low', 'moderate', 'high', or 'critical'
+  - name: npmAudit
+    displayName: 'NPM audit settings'
+    type: object
+    default:
+      enabled: true
+      mode: direct
+      failBuild: false
+      level: high
+
+  # Optional pipeline artifacts to download and copy before build steps run.
+  # Each entry downloads an artifact to $(Pipeline.Workspace)/prebuild-artifacts/{artifactName}
+  # and copies selected files into the checked-out repository.
+  # Optional per-artifact keys:
+  #   - sourcePath (string) — path inside the downloaded artifact to copy from (default: artifact root)
+  #   - targetPath (string) — destination path (default: rootDirectory)
+  #   - contents (string) — minimatch file pattern passed to CopyFiles@2 (default: '**')
+  #   - cleanTargetFolder (boolean) — clean target before copying (default: false)
+  #   - overWrite (boolean) — overwrite existing files (default: true)
+  # Example:
+  #   - artifactName: 'shared-assets'
+  #     sourcePath: 'browser'
+  #     targetPath: 'src/assets'
+  #     contents: '**/*'
+  - name: preBuildArtifacts
+    displayName: 'Artifacts to download and copy before build'
+    type: object
+    default: []
+
+  # List of publish configurations
+  # Each entry defines a publish mode and optional settings.
+  # Supported modes: standard, zip, docker, npm
+  # Optional per-target keys:
+  #   - outputPath (string) — build output directory (default: 'dist')
+  #   - packageName (string) — only applies to npm mode
+  #   - dockerfile (string) — path to Dockerfile relative to rootDirectory (default: 'Dockerfile'), only applies to docker mode
+  #   - imageName (string) — Docker image name used for tagging (required for docker mode)
+  #   - additionalFiles (list of strings) — extra files/directories to copy into Docker build context, relative to rootDirectory (e.g. ['nginx/default.conf', 'scripts']). Only applies to docker mode.
+  # Example:
+  #   - mode: standard
+  #     outputPath: 'dist/my-app'
+  #   - mode: zip
+  #     outputPath: 'dist/my-app'
+  #   - mode: docker
+  #     outputPath: 'dist/my-app'
+  #     imageName: 'my-app'
+  #     dockerfile: 'docker/Dockerfile.prod'
+  #     additionalFiles:
+  #       - 'nginx/default.conf'
+  #       - 'config/startup.sh'
+  #   - mode: npm
+  #     packageName: '@myorg/my-lib'
+  # Leave empty for validation or nightly audits without creating publish artifacts.
+  - name: publishTargets
+    displayName: 'List of publish targets (mode + options)'
+    type: object
+    default: []
+
+  # Upload created artifacts as Azure DevOps pipeline artifacts.
+  # Set to false to exercise build/package steps without publishing artifacts.
+  - name: publishArtifacts
+    displayName: 'Publish created artifacts as pipeline artifacts'
+    type: boolean
+    default: true
+
+  # Values emitted by version.yml, independent of its source.
+  # Required when publishTargets is not empty and publishArtifacts is true.
+  # Expected keys: core, semver, fullSemver, sha, shortSha
+  - name: version
+    displayName: 'Version object'
+    type: object
+    default:
+      core: ''
+      semver: ''
+      fullSemver: ''
+      sha: ''
+      shortSha: ''
+
+  # Jobs this job depends on (pass [] for no dependencies)
+  - name: dependsOn
+    displayName: 'Jobs this job depends on'
+    type: object
+    default: []
+
+  # Optional suffix to append to the job name (e.g. '_web' → job_build_spa_web)
+  - name: jobNameSuffix
+    displayName: 'Suffix appended to the job name'
+    type: string
+    default: ''
+
+jobs:
+  - job: job_build_spa${{ parameters.jobNameSuffix }}
+    displayName: 'JS: Build & Publish'
+    dependsOn: ${{ parameters.dependsOn }}
+    workspace:
+      clean: all
+
+    variables:
+      semverCore: ${{ parameters.version.core }}
+      semverSemver: ${{ parameters.version.semver }}
+      semverFullSemver: ${{ parameters.version.fullSemver }}
+      semverSha: ${{ parameters.version.sha }}
+      semverShortSha: ${{ parameters.version.shortSha }}
+      packageVersion: ${{ parameters.version.core }}
+
+    steps:
+      # ------------------------------------------------------------
+      # Checkout Repository
+      # ------------------------------------------------------------
+      - checkout: self
+        fetchDepth: 0
+        displayName: 'Checkout repository (full history)'
+
+      # ------------------------------------------------------------
+      # Download and Copy Pre-Build Artifacts
+      # ------------------------------------------------------------
+      - ${{ each artifact in parameters.preBuildArtifacts }}:
+          - task: DownloadPipelineArtifact@2
+            displayName: 'Download pre-build artifact: ${{ artifact.artifactName }}'
+            inputs:
+              artifactName: ${{ artifact.artifactName }}
+              targetPath: '$(Pipeline.Workspace)/prebuild-artifacts/${{ artifact.artifactName }}'
+
+          - task: CopyFiles@2
+            displayName: 'Copy pre-build artifact: ${{ artifact.artifactName }}'
+            inputs:
+              SourceFolder: "$(Pipeline.Workspace)/prebuild-artifacts/${{ artifact.artifactName }}/${{ coalesce(artifact.sourcePath, '.') }}"
+              Contents: "${{ coalesce(artifact.contents, '**') }}"
+              TargetFolder: '${{ coalesce(artifact.targetPath, parameters.rootDirectory) }}'
+              CleanTargetFolder: ${{ coalesce(artifact.cleanTargetFolder, false) }}
+              OverWrite: ${{ coalesce(artifact.overWrite, true) }}
+
+      # ------------------------------------------------------------
+      # Validate Version (Only if Uploading Artifacts)
+      # ------------------------------------------------------------
+      - ${{ if and(gt(length(parameters.publishTargets), 0), eq(parameters.publishArtifacts, true)) }}:
+          - bash: |
+              set -e
+
+              error=0
+
+              if [ -z "$SEMVER_CORE" ]; then
+                echo "ERROR: version.core is not set"
+                error=1
+              else
+                echo "semver.core: $SEMVER_CORE"
+              fi
+
+              if [ -z "$SEMVER_SEMVER" ]; then
+                echo "ERROR: version.semver is not set"
+                error=1
+              else
+                echo "semver.semver: $SEMVER_SEMVER"
+              fi
+
+              if [ -z "$SEMVER_FULLSEMVER" ]; then
+                echo "ERROR: version.fullSemver is not set"
+                error=1
+              else
+                echo "semver.fullSemver: $SEMVER_FULLSEMVER"
+              fi
+
+              if [ -z "$SEMVER_SHA" ]; then
+                echo "ERROR: version.sha is not set"
+                error=1
+              else
+                echo "semver.sha: $SEMVER_SHA"
+              fi
+
+              if [ -z "$SEMVER_SHORTSHA" ]; then
+                echo "ERROR: version.shortSha is not set"
+                error=1
+              else
+                echo "semver.shortSha: $SEMVER_SHORTSHA"
+              fi
+
+              if [ "$error" -ne 0 ]; then
+                echo "##[error]Version validation failed. All version fields are required when publish targets are defined."
+                exit 1
+              fi
+
+              echo "Version validation passed."
+            displayName: 'Validate version is set'
+            env:
+              SEMVER_CORE: $(semverCore)
+              SEMVER_SEMVER: $(semverSemver)
+              SEMVER_FULLSEMVER: $(semverFullSemver)
+              SEMVER_SHA: $(semverSha)
+              SEMVER_SHORTSHA: $(semverShortSha)
+
+      # ------------------------------------------------------------
+      # Update Version in package.json (When Supplied)
+      # ------------------------------------------------------------
+      - ${{ if gt(length(parameters.publishTargets), 0) }}:
+          - bash: |
+              set -e
+
+              if [ -z "$PACKAGE_VERSION" ]; then
+                echo "No version supplied; keeping package.json unchanged."
+                exit 0
+              fi
+
+              echo "Updating package version to: $PACKAGE_VERSION"
+
+              find . -name "package.json" -type f \
+                -not -path "*/node_modules/*" | while read -r file; do
+                echo "Processing: $file"
+                sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"$PACKAGE_VERSION\"/g" "$file"
+
+                echo "Updated version:"
+                grep "\"version\":" "$file" || true
+              done
+            displayName: 'Update version in package.json'
+            workingDirectory: ${{ parameters.rootDirectory }}
+            env:
+              PACKAGE_VERSION: $(packageVersion)
+
+      # ------------------------------------------------------------
+      # Update Version Query Parameters (When Supplied)
+      # ------------------------------------------------------------
+      - ${{ if gt(length(parameters.publishTargets), 0) }}:
+          - bash: |
+              set -e
+
+              if [ -z "$SEMVER_SHA" ]; then
+                echo "No version SHA supplied; keeping query parameters unchanged."
+                exit 0
+              fi
+
+              echo "Updating query parameters with SHA: $SEMVER_SHA"
+
+              find . -name "index.html" -type f | while read -r file; do
+                echo "Processing: $file"
+                sed -i "s/?x-version=0/?x-version=$SEMVER_SHA/g" "$file"
+              done
+
+              find . -name "manifest.webmanifest" -type f | while read -r file; do
+                echo "Processing: $file"
+                sed -i "s/?x-version=0/?x-version=$SEMVER_SHA/g" "$file"
+              done
+
+              echo "Version query parameters updated."
+            displayName: 'Update version query parameters in HTML files'
+            workingDirectory: ${{ parameters.rootDirectory }}
+            env:
+              SEMVER_SHA: $(semverShortSha)
+
+      # ------------------------------------------------------------
+      # Update Version in version.json (When Supplied)
+      # ------------------------------------------------------------
+      - ${{ if gt(length(parameters.publishTargets), 0) }}:
+          - bash: |
+              set -e
+
+              if [ -z "$SEMVER_CORE" ]; then
+                echo "No version supplied; keeping version.json unchanged."
+                exit 0
+              fi
+
+              find . -name "version.json" -type f | while read -r file; do
+                echo "Updating version in: $file"
+                jq --arg core "$SEMVER_CORE" \
+                   --arg semver "$SEMVER_SEMVER" \
+                   --arg fullsemver "$SEMVER_FULLSEMVER" \
+                   --arg sha "$SEMVER_SHA" \
+                   --arg shortsha "$SEMVER_SHORTSHA" \
+                   '. + {Version: {Core: $core, SemVer: $semver, FullSemVer: $fullsemver, Sha: $sha, ShortSha: $shortsha}}' \
+                   "$file" > "$file.tmp" && mv "$file.tmp" "$file"
+                echo "Updated content:"
+                cat "$file"
+              done
+            displayName: 'Update version in version.json'
+            workingDirectory: ${{ parameters.rootDirectory }}
+            env:
+              SEMVER_CORE: $(semverCore)
+              SEMVER_SEMVER: $(semverSemver)
+              SEMVER_FULLSEMVER: $(semverFullSemver)
+              SEMVER_SHA: $(semverSha)
+              SEMVER_SHORTSHA: $(semverShortSha)
+
+      # ------------------------------------------------------------
+      # Setup Node.js (reads version from .nvmrc)
+      # ------------------------------------------------------------
+      - bash: |
+          set -e
+
+          NVMRC_PATH="$ROOT_DIR/.nvmrc"
+
+          if [ ! -f "$NVMRC_PATH" ]; then
+            echo "##[error].nvmrc file not found at: $NVMRC_PATH"
+            exit 1
+          fi
+
+          NODE_VERSION=$(cat "$NVMRC_PATH" | tr -d '[:space:]')
+
+          # Strip leading 'v' if present (e.g. v20.11.0 → 20.11.0)
+          NODE_VERSION="${NODE_VERSION#v}"
+
+          if [ -z "$NODE_VERSION" ]; then
+            echo "##[error].nvmrc file is empty"
+            exit 1
+          fi
+
+          echo "Resolved Node.js version from .nvmrc: $NODE_VERSION"
+          echo "##vso[task.setvariable variable=nodeVersionSpec]$NODE_VERSION"
+        displayName: 'Read Node.js version from .nvmrc'
+        env:
+          ROOT_DIR: ${{ parameters.rootDirectory }}
+
+      - task: UseNode@1
+        displayName: 'Setup Node.js'
+        inputs:
+          version: $(nodeVersionSpec)
+
+      # ------------------------------------------------------------
+      # Resolve Package Manager
+      # Uses package.json packageManager when present; otherwise falls
+      # back to the template parameter.
+      # ------------------------------------------------------------
+      - bash: |
+          set -e
+
+          PACKAGE_JSON="$ROOT_DIR/package.json"
+          PARAM_PACKAGE_MANAGER="$PACKAGE_MANAGER"
+          RESOLVED_SPEC=""
+
+          if [ -f "$PACKAGE_JSON" ]; then
+            RESOLVED_SPEC=$(node -e "
+              const fs = require('fs');
+              const packageJsonPath = process.argv[1];
+              const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
+              process.stdout.write(packageJson.packageManager || '');
+            " "$PACKAGE_JSON")
+          fi
+
+          if [ -n "$RESOLVED_SPEC" ]; then
+            RESOLVED_MANAGER="${RESOLVED_SPEC%%@*}"
+            echo "Resolved package manager from package.json: $RESOLVED_SPEC"
+            echo "Template packageManager parameter ignored: $PARAM_PACKAGE_MANAGER"
+          else
+            RESOLVED_MANAGER="$PARAM_PACKAGE_MANAGER"
+            RESOLVED_SPEC="$PARAM_PACKAGE_MANAGER"
+            echo "No packageManager field found in package.json. Using template parameter: $RESOLVED_MANAGER"
+          fi
+
+          case "$RESOLVED_MANAGER" in
+            pnpm)
+              if [ "$RESOLVED_SPEC" = "pnpm" ]; then
+                RESOLVED_SPEC="pnpm@latest"
+              fi
+              ;;
+            yarn)
+              if [ "$RESOLVED_SPEC" = "yarn" ]; then
+                RESOLVED_SPEC="yarn@stable"
+              fi
+              ;;
+            npm|bun)
+              ;;
+            *)
+              echo "##[error]Unsupported package manager: $RESOLVED_MANAGER"
+              echo "Supported values: pnpm, npm, yarn, bun"
+              exit 1
+              ;;
+          esac
+
+          echo "##vso[task.setvariable variable=resolvedPackageManager]$RESOLVED_MANAGER"
+          echo "##vso[task.setvariable variable=resolvedPackageManagerSpec]$RESOLVED_SPEC"
+        displayName: 'Resolve package manager'
+        env:
+          ROOT_DIR: ${{ parameters.rootDirectory }}
+          PACKAGE_MANAGER: ${{ parameters.packageManager }}
+
+      # ------------------------------------------------------------
+      # Setup Package Manager
+      # Installs and activates the resolved package manager.
+      # ------------------------------------------------------------
+      - bash: |
+          set -e
+
+          case "$PKG_MANAGER" in
+            pnpm)
+              corepack enable
+              corepack prepare "$PKG_MANAGER_SPEC" --activate
+              pnpm --version
+              ;;
+            npm)
+              if [ "$PKG_MANAGER_SPEC" != "npm" ]; then
+                npm install -g "$PKG_MANAGER_SPEC"
+              else
+                echo "npm is bundled with Node.js — verifying installation"
+              fi
+              npm --version
+              ;;
+            yarn)
+              corepack enable
+              corepack prepare "$PKG_MANAGER_SPEC" --activate
+              yarn --version
+              ;;
+            bun)
+              curl -fsSL https://bun.sh/install | bash
+              export BUN_INSTALL="$HOME/.bun"
+              export PATH="$BUN_INSTALL/bin:$PATH"
+
+              echo "##vso[task.prependpath]$BUN_INSTALL/bin"
+
+              bun --version
+              ;;
+            *)
+              echo "##[error]Unsupported package manager: $PKG_MANAGER"
+              exit 1
+              ;;
+          esac
+        displayName: 'Setup package manager'
+        env:
+          PKG_MANAGER: $(resolvedPackageManager)
+          PKG_MANAGER_SPEC: $(resolvedPackageManagerSpec)
+
+      # ------------------------------------------------------------
+      # Publish Resolved Node.js and Package Manager Versions
+      # as Output Variables
+      # ------------------------------------------------------------
+      - bash: |
+          set -e
+
+          NODE_VERSION=$(node --version)
+          PM_VERSION=$($PKG_MANAGER --version)
+
+          echo "Resolved Node.js version:         $NODE_VERSION"
+          echo "Resolved $PKG_MANAGER version:    $PM_VERSION"
+
+          echo "##vso[task.setvariable variable=nodeVersion;isOutput=true]$NODE_VERSION"
+          echo "##vso[task.setvariable variable=packageManagerVersion;isOutput=true]$PM_VERSION"
+          echo "##vso[task.setvariable variable=packageManagerName;isOutput=true]$PKG_MANAGER"
+        name: nodeInfo
+        displayName: 'Publish Node.js and package manager versions as output variables'
+        workingDirectory: ${{ parameters.rootDirectory }}
+        env:
+          PKG_MANAGER: $(resolvedPackageManager)
+
+      # ------------------------------------------------------------
+      # Use .npmrc to enforce pipeline feed only on main branches
+      # ------------------------------------------------------------
+      - bash: |
+          set -e
+
+          ARTIFACTS_ORG=$(echo "${COLLECTION_URI%/}" | sed 's|https://dev.azure.com/|https://pkgs.dev.azure.com/|')
+          FEED="$ARTIFACTS_FEED"
+
+          if [ -z "$FEED" ]; then
+            echo "##[error]artifactsFeed is required."
+            exit 1
+          fi
+
+          case "$FEED" in
+            */*/*|/*|*/)
+              echo "##[error]Invalid artifactsFeed '$FEED'. Use 'FeedName' for an organization-scoped feed or 'ProjectName/FeedName' for a project-scoped feed."
+              exit 1
+              ;;
+            */*)
+              PROJECT="${FEED%%/*}"
+              FEED_NAME="${FEED#*/}"
+              FEED_URL="${ARTIFACTS_ORG}/${PROJECT}/_packaging/${FEED_NAME}/npm/registry/"
+              ;;
+            *)
+              FEED_NAME="$FEED"
+              FEED_URL="${ARTIFACTS_ORG}/_packaging/${FEED_NAME}/npm/registry/"
+              ;;
+          esac
+
+          if ! echo "$FEED_URL" | grep -qiE '^https://.*/npm/registry/'; then
+            echo "##[error]Constructed feed URL does not look like a valid NPM feed URL: $FEED_URL"
+            exit 1
+          fi
+
+          echo "Feed name: $FEED_NAME"
+          echo "Feed URL:  $FEED_URL"
+
+          NPMRC_CONTENT="registry=$FEED_URL
+          always-auth=true"
+
+          FOUND=0
+          while IFS= read -r -d '' rcFile; do
+            echo "Overwriting: $rcFile"
+            echo "$NPMRC_CONTENT" > "$rcFile"
+            FOUND=$((FOUND + 1))
+          done < <(find . -name ".npmrc" -type f \
+            -not -path "*/node_modules/*" -print0)
+
+          if [ "$FOUND" -eq 0 ]; then
+            echo "No .npmrc found. Creating one in working directory."
+            echo "$NPMRC_CONTENT" > ".npmrc"
+          fi
+
+          echo "##[section]All .npmrc files ($FOUND found) overwritten to use only the pipeline feed."
+        displayName: 'Validate feed and overwrite all .npmrc files'
+        condition: |
+          and(
+            succeeded(),
+            or(
+              eq(variables['Build.SourceBranch'], 'refs/heads/main'),
+              eq(variables['Build.SourceBranch'], 'refs/heads/master')
+            )
+          )
+        workingDirectory: ${{ parameters.rootDirectory }}
+        env:
+          ARTIFACTS_FEED: ${{ parameters.artifactsFeed }}
+          COLLECTION_URI: $(System.CollectionUri)
+
+      # ------------------------------------------------------------
+      # Configure Azure Artifacts NPM Authentication
+      # ------------------------------------------------------------
+      - bash: |
+          set -e
+
+          if [ -f ".npmrc" ]; then
+            echo "Root .npmrc found; Azure Artifacts authentication will run."
+            echo "##vso[task.setvariable variable=rootNpmrcExists]true"
+          else
+            echo "No root .npmrc found; Azure Artifacts authentication will be skipped."
+            echo "##vso[task.setvariable variable=rootNpmrcExists]false"
+          fi
+        displayName: 'Check for root .npmrc'
+        workingDirectory: ${{ parameters.rootDirectory }}
+
+      - task: npmAuthenticate@0
+        displayName: 'Authenticate with Azure Artifacts'
+        condition: and(succeeded(), eq(variables['rootNpmrcExists'], 'true'))
+        inputs:
+          workingFile: '${{ parameters.rootDirectory }}/.npmrc'
+
+      # ------------------------------------------------------------
+      # Install Dependencies
+      # Uses the resolved package manager with a frozen/immutable
+      # lockfile to ensure reproducible builds.
+      # ------------------------------------------------------------
+      - bash: |
+          set -e
+
+          case "$PKG_MANAGER" in
+            pnpm)
+              pnpm install --frozen-lockfile
+              ;;
+            npm)
+              npm ci
+              ;;
+            yarn)
+              yarn install --immutable
+              ;;
+            bun)
+              bun install --frozen-lockfile
+              ;;
+            *)
+              echo "##[error]Unsupported package manager: $PKG_MANAGER"
+              exit 1
+              ;;
+          esac
+        displayName: 'Install dependencies'
+        workingDirectory: ${{ parameters.rootDirectory }}
+        env:
+          PKG_MANAGER: $(resolvedPackageManager)
+
+      # ------------------------------------------------------------
+      # NPM Vulnerability Audit (Only if Audit Enabled)
+      # Runs npm audit and filters results based on mode:
+      #   - direct: only fails on vulnerabilities in packages listed
+      #             in package.json (uses isDirect field from JSON output)
+      #   - all:    fails on any vulnerability including transitive
+      # ------------------------------------------------------------
+      - ${{ if eq(parameters.npmAudit.enabled, true) }}:
+          - bash: |
+              set -e
+
+              echo "Running vulnerability audit (mode: $AUDIT_MODE, level: $AUDIT_LEVEL, failBuild: $AUDIT_FAIL_BUILD)"
+
+              # Always run full audit and capture JSON — exit code is handled manually
+              AUDIT_JSON=$(npm audit --json 2>/dev/null || true)
+
+              if [ -z "$AUDIT_JSON" ] || [ "$AUDIT_JSON" = "{}" ]; then
+                echo "No audit output returned."
+                exit 0
+              fi
+
+              SEVERITY_ORDER="low moderate high critical"
+
+              # Returns 1 if $1 severity meets or exceeds $2 threshold
+              meets_level() {
+                local sev="$1"
+                local threshold="$2"
+                local found_threshold=0
+                for s in $SEVERITY_ORDER; do
+                  if [ "$s" = "$threshold" ]; then found_threshold=1; fi
+                  if [ "$found_threshold" -eq 1 ] && [ "$s" = "$sev" ]; then return 0; fi
+                done
+                return 1
+              }
+
+              if [ "$AUDIT_MODE" = "direct" ]; then
+                # Filter to direct dependencies only using isDirect field
+                DIRECT_COUNT=$(echo "$AUDIT_JSON" | jq \
+                  --arg level "$AUDIT_LEVEL" \
+                  '[.vulnerabilities | to_entries[]
+                    | select(.value.isDirect == true)
+                    | select(.value.severity as $s |
+                        ["low","moderate","high","critical"]
+                        | index($level) as $li
+                        | index($s) as $si
+                        | $si != null and $si >= $li)
+                  ] | length')
+
+                TRANSITIVE_COUNT=$(echo "$AUDIT_JSON" | jq \
+                  '[.vulnerabilities | to_entries[]
+                    | select(.value.isDirect == false or .value.isDirect == null)
+                  ] | length')
+
+                echo "Direct vulnerabilities at or above '$AUDIT_LEVEL': $DIRECT_COUNT"
+                echo "Transitive vulnerabilities (informational only):   $TRANSITIVE_COUNT"
+
+                if [ "$TRANSITIVE_COUNT" -gt 0 ]; then
+                  echo "##[warning]$TRANSITIVE_COUNT transitive vulnerability/vulnerabilities found — these are owned by your dependencies' authors and cannot be fixed directly."
+                fi
+
+                FAIL_COUNT=$DIRECT_COUNT
+              else
+                # All mode — count everything at or above the threshold
+                FAIL_COUNT=$(echo "$AUDIT_JSON" | jq \
+                  --arg level "$AUDIT_LEVEL" \
+                  '[.vulnerabilities | to_entries[]
+                    | select(.value.severity as $s |
+                        ["low","moderate","high","critical"]
+                        | index($level) as $li
+                        | index($s) as $si
+                        | $si != null and $si >= $li)
+                  ] | length')
+
+                echo "Total vulnerabilities at or above '$AUDIT_LEVEL': $FAIL_COUNT"
+              fi
+
+              if [ "$FAIL_COUNT" -gt 0 ]; then
+                if [ "$AUDIT_FAIL_BUILD" = "True" ]; then
+                  echo "##[error]$FAIL_COUNT vulnerability/vulnerabilities found at level '$AUDIT_LEVEL'. Failing the build."
+                  exit 1
+                else
+                  echo "##[warning]$FAIL_COUNT vulnerability/vulnerabilities found at level '$AUDIT_LEVEL', but failBuild is disabled."
+                fi
+              else
+                echo "Vulnerability audit passed — no issues found at level '$AUDIT_LEVEL'."
+              fi
+            displayName: 'Run NPM vulnerability audit'
+            workingDirectory: ${{ parameters.rootDirectory }}
+            env:
+              AUDIT_MODE: ${{ parameters.npmAudit.mode }}
+              AUDIT_LEVEL: ${{ parameters.npmAudit.level }}
+              AUDIT_FAIL_BUILD: ${{ parameters.npmAudit.failBuild }}
+
+      # ------------------------------------------------------------
+      # Check for License Violations (Only if Linting Enabled)
+      # ------------------------------------------------------------
+      - ${{ if eq(parameters.lint, true) }}:
+          - bash: |
+              set -e
+
+              $PKG_MANAGER run license
+            displayName: 'Check licenses of dependencies'
+            workingDirectory: ${{ parameters.rootDirectory }}
+            env:
+              PKG_MANAGER: $(resolvedPackageManager)
+
+      # ------------------------------------------------------------
+      # Lint Code (Only if Linting Enabled)
+      # ------------------------------------------------------------
+      - ${{ if eq(parameters.lint, true) }}:
+          - bash: |
+              set -e
+
+              $PKG_MANAGER run lint
+            displayName: 'Run linting'
+            workingDirectory: ${{ parameters.rootDirectory }}
+            env:
+              PKG_MANAGER: $(resolvedPackageManager)
+
+      # ------------------------------------------------------------
+      # Check Translations (Only if Linting Enabled)
+      # ------------------------------------------------------------
+      - ${{ if eq(parameters.lint, true) }}:
+          - bash: |
+              set -e
+
+              $PKG_MANAGER run i18n
+            displayName: 'Check translations'
+            workingDirectory: ${{ parameters.rootDirectory }}
+            env:
+              PKG_MANAGER: $(resolvedPackageManager)
+
+      # ------------------------------------------------------------
+      # Build Project
+      # ------------------------------------------------------------
+      - bash: |
+          set -e
+
+          $PKG_MANAGER run build
+        displayName: 'Build project'
+        workingDirectory: ${{ parameters.rootDirectory }}
+        env:
+          PKG_MANAGER: $(resolvedPackageManager)
+
+      # ------------------------------------------------------------
+      # Run Unit Tests with Code Coverage (Only if Testing Enabled)
+      # ------------------------------------------------------------
+      - ${{ if eq(parameters.test, true) }}:
+          - bash: |
+              set -e
+
+              $PKG_MANAGER run test
+            displayName: 'Run tests with coverage'
+            workingDirectory: ${{ parameters.rootDirectory }}
+            env:
+              PKG_MANAGER: $(resolvedPackageManager)
+
+      # ------------------------------------------------------------
+      # Publish Test Results (Only if Testing Enabled)
+      # ------------------------------------------------------------
+      - ${{ if eq(parameters.test, true) }}:
+          - task: PublishTestResults@2
+            displayName: 'Publish test results'
+            condition: always()
+            inputs:
+              testResultsFormat: 'JUnit'
+              testResultsFiles: '**/junit*.xml'
+              searchFolder: ${{ parameters.rootDirectory }}
+              mergeTestResults: true
+
+      # ------------------------------------------------------------
+      # Publish Code Coverage Results (Only if Testing Enabled)
+      # ------------------------------------------------------------
+      - ${{ if eq(parameters.test, true) }}:
+          - task: PublishCodeCoverageResults@2
+            displayName: 'Publish code coverage'
+            condition: always()
+            inputs:
+              summaryFileLocation: '${{ parameters.rootDirectory }}/coverage/**/cobertura-coverage.xml'
+
+      # ============================================================
+      # Publish Targets Loop
+      # Iterates over each entry in publishTargets and runs the
+      # appropriate publish + upload steps based on mode.
+      # ============================================================
+      - ${{ each target in parameters.publishTargets }}:
+          # ------------------------------------------------------------
+          # Publish: standard (${{ coalesce(target.outputPath, 'dist') }})
+          # ------------------------------------------------------------
+          - ${{ if eq(target.mode, 'standard') }}:
+              - ${{ if eq(parameters.publishArtifacts, true) }}:
+                  - task: PublishPipelineArtifact@1
+                    displayName: "Upload Standard artifacts: ${{ coalesce(target.outputPath, 'dist') }}"
+                    inputs:
+                      targetPath: "${{ parameters.rootDirectory }}/${{ coalesce(target.outputPath, 'dist') }}"
+                      artifact: 'spa${{ parameters.jobNameSuffix }}'
+                      publishLocation: 'pipeline'
+
+          # ------------------------------------------------------------
+          # Publish: zip (${{ coalesce(target.outputPath, 'dist') }})
+          # Compresses the build output directory into a .zip archive
+          # and publishes it as a pipeline artifact.
+          # ------------------------------------------------------------
+          - ${{ if eq(target.mode, 'zip') }}:
+              - bash: |
+                  set -e
+
+                  ZIP_OUTPUT="$STAGING_DIR/zip"
+                  mkdir -p "$ZIP_OUTPUT"
+
+                  SOURCE_PATH="./$OUTPUT_DIR"
+
+                  if [ ! -d "$SOURCE_PATH" ]; then
+                    echo "##[error]Output directory not found: $SOURCE_PATH"
+                    exit 1
+                  fi
+
+                  PROJECT_NAME=$(basename "$OUTPUT_DIR")
+                  ZIP_FILE="$ZIP_OUTPUT/${PROJECT_NAME}-${SEMVER:-$BUILD_ID}.zip"
+
+                  echo "Creating zip archive from: $SOURCE_PATH"
+                  echo "Project name: $PROJECT_NAME"
+                  echo "Archive path: $ZIP_FILE"
+
+                  cd "$SOURCE_PATH"
+                  zip -r "$ZIP_FILE" .
+
+                  echo ""
+                  echo "=============================================================================="
+                  echo "Zip archive created"
+                  echo "=============================================================================="
+                  ls -lh "$ZIP_FILE"
+                  echo "=============================================================================="
+                displayName: "Create zip archive: ${{ coalesce(target.outputPath, 'dist') }}"
+                workingDirectory: ${{ parameters.rootDirectory }}
+                env:
+                  STAGING_DIR: $(Build.ArtifactStagingDirectory)
+                  OUTPUT_DIR: ${{ coalesce(target.outputPath, 'dist') }}
+                  SEMVER: $(semverSemver)
+                  BUILD_ID: $(Build.BuildId)
+
+              - ${{ if eq(parameters.publishArtifacts, true) }}:
+                  - task: PublishPipelineArtifact@1
+                    displayName: 'Upload zip artifact'
+                    inputs:
+                      targetPath: '$(Build.ArtifactStagingDirectory)/zip'
+                      artifact: 'zip${{ parameters.jobNameSuffix }}'
+                      publishLocation: 'pipeline'
+
+          # ------------------------------------------------------------
+          # Publish: docker (${{ coalesce(target.outputPath, 'dist') }})
+          # Builds the Docker image locally, exports it as a .tar
+          # archive via `docker save`, and publishes the image tar
+          # as a pipeline artifact.
+          # Supports custom Dockerfile path and additional files.
+          # ------------------------------------------------------------
+          - ${{ if eq(target.mode, 'docker') }}:
+              - bash: |
+                  set -e
+
+                  DOCKER_CONTEXT="$STAGING_DIR/docker-build"
+                  mkdir -p "$DOCKER_CONTEXT"
+
+                  echo "Copying build output from: ./$OUTPUT_DIR"
+                  cp -R "./$OUTPUT_DIR" "$DOCKER_CONTEXT/app"
+
+                  DOCKERFILE_PATH="./${DOCKERFILE}"
+                  if [ -f "$DOCKERFILE_PATH" ]; then
+                    echo "Copying Dockerfile from: $DOCKERFILE_PATH"
+                    cp "$DOCKERFILE_PATH" "$DOCKER_CONTEXT/Dockerfile"
+                  else
+                    echo "##[error]Dockerfile not found at: $DOCKERFILE_PATH"
+                    exit 1
+                  fi
+
+                  if [ -f ".dockerignore" ]; then
+                    echo "Copying .dockerignore"
+                    cp ".dockerignore" "$DOCKER_CONTEXT/"
+                  fi
+
+                  echo "##[section]Docker build context prepared."
+                  ls -lhR "$DOCKER_CONTEXT"
+                displayName: "Prepare Docker build context: ${{ coalesce(target.outputPath, 'dist') }}"
+                workingDirectory: ${{ parameters.rootDirectory }}
+                env:
+                  STAGING_DIR: $(Build.ArtifactStagingDirectory)
+                  OUTPUT_DIR: ${{ coalesce(target.outputPath, 'dist') }}
+                  DOCKERFILE: ${{ coalesce(target.dockerfile, 'Dockerfile') }}
+
+              # ------------------------------------------------------------
+              # Copy additional files into Docker build context
+              # ------------------------------------------------------------
+              - ${{ each file in target.additionalFiles }}:
+                  - bash: |
+                      set -e
+
+                      SOURCE_PATH="./$ADDITIONAL_FILE"
+                      DOCKER_CONTEXT="$STAGING_DIR/docker-build"
+
+                      if [ ! -e "$SOURCE_PATH" ]; then
+                        echo "##[error]Additional file/directory not found: $SOURCE_PATH"
+                        exit 1
+                      fi
+
+                      TARGET_DIR="$DOCKER_CONTEXT/$(dirname "$ADDITIONAL_FILE")"
+                      mkdir -p "$TARGET_DIR"
+
+                      echo "Copying additional file: $SOURCE_PATH → $TARGET_DIR/"
+                      cp -R "$SOURCE_PATH" "$TARGET_DIR/"
+                    displayName: 'Copy additional file: ${{ file }}'
+                    workingDirectory: ${{ parameters.rootDirectory }}
+                    env:
+                      STAGING_DIR: $(Build.ArtifactStagingDirectory)
+                      ADDITIONAL_FILE: ${{ file }}
+
+              # ------------------------------------------------------------
+              # Build Docker image and export as .tar archive
+              # ------------------------------------------------------------
+              - bash: |
+                  set -e
+
+                  DOCKER_CONTEXT="$STAGING_DIR/docker-build"
+                  image_version="${SEMVER:-$BUILD_ID}"
+                  IMAGE_TAG="${IMAGE_NAME}:${image_version}"
+
+                  echo "Building Docker image: $IMAGE_TAG"
+                  docker build -t "$IMAGE_TAG" "$DOCKER_CONTEXT"
+
+                  DOCKER_OUTPUT="$STAGING_DIR/docker"
+                  mkdir -p "$DOCKER_OUTPUT"
+
+                  TAR_PATH="$DOCKER_OUTPUT/${IMAGE_NAME//\//_}-${image_version}.tar"
+
+                  echo "Saving Docker image to: $TAR_PATH"
+                  docker save -o "$TAR_PATH" "$IMAGE_TAG"
+
+                  echo ""
+                  echo "=============================================================================="
+                  echo "Docker image saved"
+                  echo "=============================================================================="
+                  ls -lh "$TAR_PATH"
+                  echo "=============================================================================="
+                displayName: 'Build and save Docker image'
+                env:
+                  STAGING_DIR: $(Build.ArtifactStagingDirectory)
+                  IMAGE_NAME: ${{ target.imageName }}
+                  SEMVER: $(semverSemver)
+                  BUILD_ID: $(Build.BuildId)
+
+              # ------------------------------------------------------------
+              # Publish Docker image tar as pipeline artifact
+              # ------------------------------------------------------------
+              - ${{ if eq(parameters.publishArtifacts, true) }}:
+                  - task: PublishPipelineArtifact@1
+                    displayName: 'Upload Docker image artifact'
+                    inputs:
+                      targetPath: '$(Build.ArtifactStagingDirectory)/docker'
+                      artifact: 'docker${{ parameters.jobNameSuffix }}'
+                      publishLocation: 'pipeline'
+
+          # ------------------------------------------------------------
+          # Publish: npm (${{ coalesce(target.packageName, 'package') }})
+          # Packs the library for publishing to an NPM feed.
+          # Uses the resolved package manager's pack command.
+          # ------------------------------------------------------------
+          - ${{ if eq(target.mode, 'npm') }}:
+              - bash: |
+                  set -e
+
+                  PACKAGE_DIR="$STAGING_DIR/npm-packages"
+                  mkdir -p "$PACKAGE_DIR"
+
+                  OUTPUT_PATH="./$OUTPUT_DIR"
+
+                  echo "Packing NPM package from: $OUTPUT_PATH"
+                  echo "Package version: $SEMVER_CORE"
+                  echo "Package manager: $PKG_MANAGER"
+
+                  cd "$OUTPUT_PATH"
+
+                  if [ "$PKG_MANAGER" = "yarn" ]; then
+                    yarn pack --out "$PACKAGE_DIR/package.tgz"
+                  elif [ "$PKG_MANAGER" = "bun" ]; then
+                    bun pm pack --destination "$PACKAGE_DIR"
+                  elif [ "$PKG_MANAGER" = "pnpm" ]; then
+                    pnpm pack --pack-destination "$PACKAGE_DIR"
+                  else
+                    npm pack --pack-destination "$PACKAGE_DIR"
+                  fi
+
+                  echo ""
+                  echo "=============================================================================="
+                  echo "Created NPM Packages"
+                  echo "=============================================================================="
+                  ls -lh "$PACKAGE_DIR"
+                  echo "=============================================================================="
+                displayName: "Create NPM package: ${{ coalesce(target.packageName, 'package') }}"
+                workingDirectory: ${{ parameters.rootDirectory }}
+                env:
+                  STAGING_DIR: $(Build.ArtifactStagingDirectory)
+                  OUTPUT_DIR: ${{ coalesce(target.outputPath, 'dist') }}
+                  SEMVER_CORE: $(semverCore)
+                  PKG_MANAGER: $(resolvedPackageManager)
+
+              - ${{ if eq(parameters.publishArtifacts, true) }}:
+                  - task: PublishPipelineArtifact@1
+                    displayName: "Upload NPM packages: ${{ coalesce(target.packageName, 'package') }}"
+                    inputs:
+                      targetPath: '$(Build.ArtifactStagingDirectory)/npm-packages'
+                      artifact: 'npm-packages${{ parameters.jobNameSuffix }}'
+                      publishLocation: 'pipeline'
