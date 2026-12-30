@@ -630,49 +630,18 @@ Replace it with the current version if the linter rejects a new task or input.
 Run `make help` to list all targets. The templates themselves only run in Azure DevOps, so test
 changes there with a pipeline that references your branch.
 
-## CI/CD
+### Releases
 
-| Workflow                                       | Trigger                              | What it does                             |
-|------------------------------------------------|--------------------------------------|------------------------------------------|
-| [PR Validation](.github/workflows/pr.yml)      | Pull requests to `main`, manual      | Runs `make check`                        |
-| [Deployment](.github/workflows/deployment.yml) | Push to `main` (except docs), manual | Version, tag `v<version>` and `latest`   |
+Every push to `main` that changes more than docs or `.github/` creates a `v<version>` tag and moves
+`latest`. The patch version goes up by default. Add `+semver: minor` or `+semver: major` to a commit
+message to bump a different part.
 
-Deployment uses the reusable workflows from
-[Neskatin/Workflows](https://github.com/Neskatin/Workflows). Tagging runs in the GitHub
-Environment `AzureDevOps.Pipelines`. Add protection rules there if releases need an approval.
+### Dependency updates
 
-## Releases
-
-Versions are calculated by [GitVersion](https://gitversion.net) from git history and
-`v`-prefixed tags. By default, each release increments the patch version. To bump a
-different part, add one of these to a commit message (the
-[pull request template](.github/pull_request_template.md) has a block for it):
-
-```text
-+semver: major
-+semver: minor
-+semver: patch
-```
-
-Run `make version` to see the version for the current commit (needs the
-[.NET SDK](https://dotnet.microsoft.com/download), because GitVersion is a .NET tool).
-
-## Dependency updates
-
-[Renovate](https://docs.renovatebot.com) opens pull requests for outdated dependencies
-once a month. Minor and patch updates are grouped, major updates get their own pull
-request. Security updates ignore the schedule. Nothing is merged automatically.
-
-This includes the Azure Pipelines tasks, Corepack, pnpm, and Yarn versions, and default Node.js and
+Renovate updates the Azure Pipelines tasks, Corepack, pnpm, and Yarn versions, and default Node.js and
 .NET versions in `src/`, and ShellCheck in `lint/`. `customManagers` in `renovate.json5` finds these
 versions; extend it when you add a version in a new place. Updates to the default Node.js or .NET
 version affect consumers, so review them as possible breaking changes.
-
-## AI coding agents
-
-`AGENTS.md` contains the rules for security and pull requests.
-`CLAUDE.md` and `GEMINI.md` reference it, so all agents follow the same rules.
-Update `AGENTS.md` when your project's conventions change.
 
 ## Contributing
 
