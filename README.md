@@ -663,6 +663,11 @@ Run `make version` to see the version for the current commit (needs the
 once a month. Minor and patch updates are grouped, major updates get their own pull
 request. Security updates ignore the schedule. Nothing is merged automatically.
 
+This includes the Azure Pipelines tasks, Corepack, pnpm, and Yarn versions, and default Node.js and
+.NET versions in `src/`, and ShellCheck in `lint/`. `customManagers` in `renovate.json5` finds these
+versions; extend it when you add a version in a new place. Updates to the default Node.js or .NET
+version affect consumers, so review them as possible breaking changes.
+
 ## AI coding agents
 
 `AGENTS.md` contains the rules for security and pull requests.

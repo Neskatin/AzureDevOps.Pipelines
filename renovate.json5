@@ -8,6 +8,7 @@
 // Features:
 //   - Groups minor/patch updates into a single PR
 //   - Separates major updates for careful review
+//   - Covers the versions hardcoded in src/, README.md, and lint/
 //   - Runs monthly (first day of the month, before 04:00 UTC)
 //
 // Requirements:
@@ -43,6 +44,91 @@
 
   // Branch naming convention
   "branchPrefix": "renovate/",
+
+  // Versions that Renovate's built-in managers do not find
+  "customManagers": [
+    {
+      // The built-in azure-pipelines manager skips steps inside ${{ if }} blocks
+      "description": "Azure Pipelines tasks in the templates",
+      "customType": "regex",
+      "managerFilePatterns": ["/^src/.+\\.ya?ml$/"],
+      "matchStrings": ["\\n\\s*(?:- )?task: (?<depName>[\\w.-]+)@(?<currentValue>\\d+)"],
+      "datasourceTemplate": "azure-pipelines-tasks",
+      "extractVersionTemplate": "^(?<version>\\d+)",
+      "versioningTemplate": "loose"
+    },
+    {
+      "description": "Azure Pipelines tasks mentioned in the README",
+      "customType": "regex",
+      "managerFilePatterns": ["/^README\\.md$/"],
+      "matchStrings": ["\\b(?<depName>AzureCLI)@(?<currentValue>\\d+)"],
+      "datasourceTemplate": "azure-pipelines-tasks",
+      "extractVersionTemplate": "^(?<version>\\d+)",
+      "versioningTemplate": "loose"
+    },
+    {
+      "description": "Corepack version in the setup step and README",
+      "customType": "regex",
+      "managerFilePatterns": ["/^src/steps/setup-corepack\\.yml$/", "/^README\\.md$/"],
+      "matchStrings": ["[Cc]orepack[@ ](?<currentValue>\\d+\\.\\d+\\.\\d+)"],
+      "depNameTemplate": "corepack",
+      "datasourceTemplate": "npm"
+    },
+    {
+      "description": "Default pnpm version in the setup step and README",
+      "customType": "regex",
+      "managerFilePatterns": ["/^src/steps/setup-corepack\\.yml$/", "/^README\\.md$/"],
+      "matchStrings": ["pnpm[@ ](?<currentValue>\\d+\\.\\d+\\.\\d+)"],
+      "depNameTemplate": "pnpm",
+      "datasourceTemplate": "npm"
+    },
+    {
+      "description": "Default Yarn version in the setup step and README",
+      "customType": "regex",
+      "managerFilePatterns": ["/^src/steps/setup-corepack\\.yml$/", "/^README\\.md$/"],
+      "matchStrings": ["[Yy]arn[@ ](?<currentValue>\\d+\\.\\d+\\.\\d+)"],
+      "depNameTemplate": "yarn",
+      "packageNameTemplate": "@yarnpkg/cli",
+      "datasourceTemplate": "npm"
+    },
+    {
+      // Own name, so these consumer-facing defaults get a separate PR from .nvmrc
+      "description": "Default Node.js version of the templates",
+      "customType": "regex",
+      "managerFilePatterns": ["/^src/.+\\.ya?ml$/", "/^README\\.md$/"],
+      "matchStrings": [
+        "nodeVersion: '(?<currentValue>\\d+\\.x)'",
+        "- name: nodeVersion\\n(?:\\s+(?:displayName|type): .*\\n)*\\s+default: '(?<currentValue>\\d+\\.x)'",
+        "\\| `nodeVersion`\\s*\\| `(?<currentValue>\\d+\\.x)`"
+      ],
+      "depNameTemplate": "template-default-node",
+      "packageNameTemplate": "node",
+      "datasourceTemplate": "node-version",
+      "versioningTemplate": "node"
+    },
+    {
+      "description": "Default .NET SDK version of the templates",
+      "customType": "regex",
+      "managerFilePatterns": ["/^src/.+\\.ya?ml$/", "/^README\\.md$/"],
+      "matchStrings": [
+        "dotnetVersion: '(?<currentValue>\\d+\\.x)'",
+        "- name: dotnetVersion\\n(?:\\s+(?:displayName|type): .*\\n)*\\s+default: '(?<currentValue>\\d+\\.x)'",
+        "\\| `dotnetVersion`\\s*\\| `(?<currentValue>\\d+\\.x)`"
+      ],
+      "depNameTemplate": "template-default-dotnet-sdk",
+      "packageNameTemplate": "dotnet-sdk",
+      "datasourceTemplate": "dotnet-version",
+      "versioningTemplate": "npm"
+    },
+    {
+      "description": "ShellCheck version and checksums in the lint script",
+      "customType": "regex",
+      "managerFilePatterns": ["/^lint/lint-pipelines\\.mjs$/"],
+      "matchStrings": ["version: '(?<currentValue>v[\\d.]+)', sha256: '(?<currentDigest>[a-f0-9]{64})'"],
+      "depNameTemplate": "koalaman/shellcheck",
+      "datasourceTemplate": "github-release-attachments"
+    }
+  ],
 
   // Major updates are not grouped, so each one gets its own PR
   "packageRules": [

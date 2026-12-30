@@ -28,12 +28,12 @@ import { isMap, isScalar, LineCounter, parseDocument, visit } from 'yaml';
 
 const ROOT = resolve(import.meta.dirname, '..');
 
-const SHELLCHECK_VERSION = 'v0.12.0';
-const SHELLCHECK_SHA256 = {
-  'linux.x86_64': '11b3672390576d2dc9d7172d52d51a90f917100b07e0f840a1a96bcc6bc9294e',
-  'linux.aarch64': '67c620344c90f87fe229844d537bc45499c9e6bb93efeb136d0ccf05b6f51aed',
-  'darwin.x86_64': '5d7d970bb3b1f4bbc085bb832931732628969873df9e13678cd0204ab540fc65',
-  'darwin.aarch64': 'c014f7e5f766d68c9ce6f2cd322f8c2b7e531dc7ad7f008b30ec76b6d606a307',
+// Renovate updates each version together with its checksum (see renovate.json5).
+const SHELLCHECK = {
+  'linux.x86_64': { version: 'v0.12.0', sha256: '11b3672390576d2dc9d7172d52d51a90f917100b07e0f840a1a96bcc6bc9294e' },
+  'linux.aarch64': { version: 'v0.12.0', sha256: '67c620344c90f87fe229844d537bc45499c9e6bb93efeb136d0ccf05b6f51aed' },
+  'darwin.x86_64': { version: 'v0.12.0', sha256: '5d7d970bb3b1f4bbc085bb832931732628969873df9e13678cd0204ab540fc65' },
+  'darwin.aarch64': { version: 'v0.12.0', sha256: 'c014f7e5f766d68c9ce6f2cd322f8c2b7e531dc7ad7f008b30ec76b6d606a307' },
 };
 
 // ------------------------------------------------------------
@@ -149,15 +149,16 @@ function checkParameters(document, text, lineOf) {
 async function installShellCheck() {
   const os = { linux: 'linux', darwin: 'darwin' }[process.platform];
   const arch = { x64: 'x86_64', arm64: 'aarch64' }[process.arch];
-  const expected = SHELLCHECK_SHA256[`${os}.${arch}`];
-  if (!expected) throw new Error(`No ShellCheck download for ${process.platform} ${process.arch}`);
+  const release = SHELLCHECK[`${os}.${arch}`];
+  if (!release) throw new Error(`No ShellCheck download for ${process.platform} ${process.arch}`);
+  const { version, sha256: expected } = release;
 
   const cache = join(ROOT, 'node_modules', '.cache', 'shellcheck');
-  const binary = join(cache, `shellcheck-${SHELLCHECK_VERSION}`, 'shellcheck');
+  const binary = join(cache, `shellcheck-${version}`, 'shellcheck');
   if (existsSync(binary)) return binary;
 
-  const name = `shellcheck-${SHELLCHECK_VERSION}.${os}.${arch}.tar.gz`;
-  const url = `https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/${name}`;
+  const name = `shellcheck-${version}.${os}.${arch}.tar.gz`;
+  const url = `https://github.com/koalaman/shellcheck/releases/download/${version}/${name}`;
   console.log(`Downloading ${url}`);
   const response = await fetch(url);
   if (!response.ok) throw new Error(`ShellCheck download failed: HTTP ${response.status}`);

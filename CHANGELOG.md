@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   package promotion, repository tagging, and deployment, migrated from the previous Azure DevOps repository.
 - `make format` and `make lint` for formatting and checking the templates.
 - `additionalDotnetVersions` in `src/build/dotnet.yml` installs more .NET SDKs for multi-target libraries.
+- Renovate updates the task, tool, and default runtime versions in the templates and ShellCheck in the lint script.
 
 ### Changed
 
