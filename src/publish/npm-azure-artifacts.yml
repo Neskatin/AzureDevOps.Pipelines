@@ -187,12 +187,14 @@ jobs:
             # Setup Package Manager
             # Installs and activates the selected package manager.
             # ------------------------------------------------------------
+            - template: ../steps/setup-corepack.yml
+              parameters:
+                packageManager: ${{ parameters.packageManager }}
+
             - ${{ if eq(parameters.packageManager, 'pnpm') }}:
                 - bash: |
                     set -e
 
-                    corepack enable
-                    corepack prepare pnpm@latest --activate
                     pnpm --version
                   displayName: 'Setup pnpm'
 
@@ -208,8 +210,6 @@ jobs:
                 - bash: |
                     set -e
 
-                    corepack enable
-                    corepack prepare yarn@stable --activate
                     yarn --version
                   displayName: 'Setup yarn'
 
@@ -324,9 +324,7 @@ jobs:
                   echo ""
                   echo "Publishing: $PACKAGE_NAME"
 
-                  if [ "$PKG_MANAGER" = "yarn" ]; then
-                    yarn npm publish "$package" --access public
-                  elif [ "$PKG_MANAGER" = "bun" ]; then
+                  if [ "$PKG_MANAGER" = "bun" ]; then
                     bun publish "$package" --access public
                   elif [ "$PKG_MANAGER" = "pnpm" ]; then
                     pnpm publish "$package" --access public --no-git-checks

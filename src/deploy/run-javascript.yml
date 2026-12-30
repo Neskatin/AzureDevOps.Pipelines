@@ -210,13 +210,15 @@ jobs:
             # Prepares the selected command runner only. Project
             # dependencies are not installed by this template.
             # ------------------------------------------------------------
+            - template: ../steps/setup-corepack.yml
+              parameters:
+                packageManager: ${{ parameters.packageManager }}
+
             - bash: |
                 set -euo pipefail
 
                 case "$PKG_MANAGER" in
                   pnpm)
-                    corepack enable
-                    corepack prepare pnpm@latest --activate
                     pnpm --version
                     ;;
                   npm)
@@ -225,8 +227,6 @@ jobs:
                     npx --version
                     ;;
                   yarn)
-                    corepack enable
-                    corepack prepare yarn@stable --activate
                     yarn --version
                     ;;
                   bun)

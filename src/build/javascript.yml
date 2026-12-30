@@ -469,17 +469,7 @@ jobs:
           fi
 
           case "$RESOLVED_MANAGER" in
-            pnpm)
-              if [ "$RESOLVED_SPEC" = "pnpm" ]; then
-                RESOLVED_SPEC="pnpm@latest"
-              fi
-              ;;
-            yarn)
-              if [ "$RESOLVED_SPEC" = "yarn" ]; then
-                RESOLVED_SPEC="yarn@stable"
-              fi
-              ;;
-            npm|bun)
+            pnpm|yarn|npm|bun)
               ;;
             *)
               echo "##[error]Unsupported package manager: $RESOLVED_MANAGER"
@@ -499,13 +489,16 @@ jobs:
       # Setup Package Manager
       # Installs and activates the resolved package manager.
       # ------------------------------------------------------------
+      - template: ../steps/setup-corepack.yml
+        parameters:
+          packageManager: $(resolvedPackageManager)
+          packageManagerSpec: $(resolvedPackageManagerSpec)
+
       - bash: |
           set -e
 
           case "$PKG_MANAGER" in
             pnpm)
-              corepack enable
-              corepack prepare "$PKG_MANAGER_SPEC" --activate
               pnpm --version
               ;;
             npm)
@@ -517,8 +510,6 @@ jobs:
               npm --version
               ;;
             yarn)
-              corepack enable
-              corepack prepare "$PKG_MANAGER_SPEC" --activate
               yarn --version
               ;;
             bun)
@@ -867,20 +858,23 @@ jobs:
       # ============================================================
       # Publish Targets Loop
       # Iterates over each entry in publishTargets and runs the
-      # appropriate publish + upload steps based on mode.
+      # appropriate packaging steps based on mode.
       # ============================================================
       - ${{ each target in parameters.publishTargets }}:
           # ------------------------------------------------------------
           # Publish: standard (${{ coalesce(target.outputPath, 'dist') }})
           # ------------------------------------------------------------
-          - ${{ if eq(target.mode, 'standard') }}:
-              - ${{ if eq(parameters.publishArtifacts, true) }}:
-                  - task: PublishPipelineArtifact@1
-                    displayName: "Upload Standard artifacts: ${{ coalesce(target.outputPath, 'dist') }}"
-                    inputs:
-                      targetPath: "${{ parameters.rootDirectory }}/${{ coalesce(target.outputPath, 'dist') }}"
-                      artifact: 'spa${{ parameters.jobNameSuffix }}'
-                      publishLocation: 'pipeline'
+          - ${{ if and(eq(target.mode, 'standard'), eq(parameters.publishArtifacts, true)) }}:
+              - bash: |
+                  set -euo pipefail
+
+                  mkdir -p "$ARTIFACT_DIR"
+                  cp -a -- "$OUTPUT_DIR/." "$ARTIFACT_DIR/"
+                displayName: "Stage standard artifacts: ${{ coalesce(target.outputPath, 'dist') }}"
+                workingDirectory: ${{ parameters.rootDirectory }}
+                env:
+                  OUTPUT_DIR: ${{ coalesce(target.outputPath, 'dist') }}
+                  ARTIFACT_DIR: $(Build.ArtifactStagingDirectory)/spa
 
           # ------------------------------------------------------------
           # Publish: zip (${{ coalesce(target.outputPath, 'dist') }})
@@ -925,14 +919,6 @@ jobs:
                   SEMVER: $(semverSemver)
                   BUILD_ID: $(Build.BuildId)
 
-              - ${{ if eq(parameters.publishArtifacts, true) }}:
-                  - task: PublishPipelineArtifact@1
-                    displayName: 'Upload zip artifact'
-                    inputs:
-                      targetPath: '$(Build.ArtifactStagingDirectory)/zip'
-                      artifact: 'zip${{ parameters.jobNameSuffix }}'
-                      publishLocation: 'pipeline'
-
           # ------------------------------------------------------------
           # Publish: docker (${{ coalesce(target.outputPath, 'dist') }})
           # Builds the Docker image locally, exports it as a .tar
@@ -944,8 +930,7 @@ jobs:
               - bash: |
                   set -e
 
-                  DOCKER_CONTEXT="$STAGING_DIR/docker-build"
-                  mkdir -p "$DOCKER_CONTEXT"
+                  DOCKER_CONTEXT=$(mktemp -d "$STAGING_DIR/docker-build.XXXXXX")
 
                   echo "Copying build output from: ./$OUTPUT_DIR"
                   cp -R "./$OUTPUT_DIR" "$DOCKER_CONTEXT/app"
@@ -966,6 +951,7 @@ jobs:
 
                   echo "##[section]Docker build context prepared."
                   ls -lhR "$DOCKER_CONTEXT"
+                  echo "##vso[task.setvariable variable=javascriptDockerContext]$DOCKER_CONTEXT"
                 displayName: "Prepare Docker build context: ${{ coalesce(target.outputPath, 'dist') }}"
                 workingDirectory: ${{ parameters.rootDirectory }}
                 env:
@@ -981,7 +967,6 @@ jobs:
                       set -e
 
                       SOURCE_PATH="./$ADDITIONAL_FILE"
-                      DOCKER_CONTEXT="$STAGING_DIR/docker-build"
 
                       if [ ! -e "$SOURCE_PATH" ]; then
                         echo "##[error]Additional file/directory not found: $SOURCE_PATH"
@@ -996,7 +981,7 @@ jobs:
                     displayName: 'Copy additional file: ${{ file }}'
                     workingDirectory: ${{ parameters.rootDirectory }}
                     env:
-                      STAGING_DIR: $(Build.ArtifactStagingDirectory)
+                      DOCKER_CONTEXT: $(javascriptDockerContext)
                       ADDITIONAL_FILE: ${{ file }}
 
               # ------------------------------------------------------------
@@ -1005,7 +990,6 @@ jobs:
               - bash: |
                   set -e
 
-                  DOCKER_CONTEXT="$STAGING_DIR/docker-build"
                   image_version="${SEMVER:-$BUILD_ID}"
                   IMAGE_TAG="${IMAGE_NAME}:${image_version}"
 
@@ -1029,20 +1013,10 @@ jobs:
                 displayName: 'Build and save Docker image'
                 env:
                   STAGING_DIR: $(Build.ArtifactStagingDirectory)
+                  DOCKER_CONTEXT: $(javascriptDockerContext)
                   IMAGE_NAME: ${{ target.imageName }}
                   SEMVER: $(semverSemver)
                   BUILD_ID: $(Build.BuildId)
-
-              # ------------------------------------------------------------
-              # Publish Docker image tar as pipeline artifact
-              # ------------------------------------------------------------
-              - ${{ if eq(parameters.publishArtifacts, true) }}:
-                  - task: PublishPipelineArtifact@1
-                    displayName: 'Upload Docker image artifact'
-                    inputs:
-                      targetPath: '$(Build.ArtifactStagingDirectory)/docker'
-                      artifact: 'docker${{ parameters.jobNameSuffix }}'
-                      publishLocation: 'pipeline'
 
           # ------------------------------------------------------------
           # Publish: npm (${{ coalesce(target.packageName, 'package') }})
@@ -1065,7 +1039,7 @@ jobs:
                   cd "$OUTPUT_PATH"
 
                   if [ "$PKG_MANAGER" = "yarn" ]; then
-                    yarn pack --out "$PACKAGE_DIR/package.tgz"
+                    yarn pack --out "$PACKAGE_DIR/%s-%v.tgz"
                   elif [ "$PKG_MANAGER" = "bun" ]; then
                     bun pm pack --destination "$PACKAGE_DIR"
                   elif [ "$PKG_MANAGER" = "pnpm" ]; then
@@ -1088,10 +1062,38 @@ jobs:
                   SEMVER_CORE: $(semverCore)
                   PKG_MANAGER: $(resolvedPackageManager)
 
-              - ${{ if eq(parameters.publishArtifacts, true) }}:
-                  - task: PublishPipelineArtifact@1
-                    displayName: "Upload NPM packages: ${{ coalesce(target.packageName, 'package') }}"
-                    inputs:
-                      targetPath: '$(Build.ArtifactStagingDirectory)/npm-packages'
-                      artifact: 'npm-packages${{ parameters.jobNameSuffix }}'
-                      publishLocation: 'pipeline'
+      # ------------------------------------------------------------
+      # Upload each artifact once after all its targets are staged
+      # ------------------------------------------------------------
+      # Upload all standard outputs.
+      - ${{ if and(eq(parameters.publishArtifacts, true), containsValue(parameters.publishTargets.*.mode, 'standard')) }}:
+          - task: PublishPipelineArtifact@1
+            displayName: 'Upload standard artifacts'
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/spa'
+              artifact: 'spa${{ parameters.jobNameSuffix }}'
+              publishLocation: 'pipeline'
+      # Upload all zip outputs.
+      - ${{ if and(eq(parameters.publishArtifacts, true), containsValue(parameters.publishTargets.*.mode, 'zip')) }}:
+          - task: PublishPipelineArtifact@1
+            displayName: 'Upload zip artifacts'
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/zip'
+              artifact: 'zip${{ parameters.jobNameSuffix }}'
+              publishLocation: 'pipeline'
+      # Upload all docker outputs.
+      - ${{ if and(eq(parameters.publishArtifacts, true), containsValue(parameters.publishTargets.*.mode, 'docker')) }}:
+          - task: PublishPipelineArtifact@1
+            displayName: 'Upload docker artifacts'
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/docker'
+              artifact: 'docker${{ parameters.jobNameSuffix }}'
+              publishLocation: 'pipeline'
+      # Upload all npm outputs.
+      - ${{ if and(eq(parameters.publishArtifacts, true), containsValue(parameters.publishTargets.*.mode, 'npm')) }}:
+          - task: PublishPipelineArtifact@1
+            displayName: 'Upload npm artifacts'
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/npm-packages'
+              artifact: 'npm-packages${{ parameters.jobNameSuffix }}'
+              publishLocation: 'pipeline'

@@ -211,17 +211,7 @@ jobs:
           fi
 
           case "$RESOLVED_MANAGER" in
-            pnpm)
-              if [ "$RESOLVED_SPEC" = "pnpm" ]; then
-                RESOLVED_SPEC="pnpm@latest"
-              fi
-              ;;
-            yarn)
-              if [ "$RESOLVED_SPEC" = "yarn" ]; then
-                RESOLVED_SPEC="yarn@stable"
-              fi
-              ;;
-            npm|bun)
+            pnpm|yarn|npm|bun)
               ;;
             *)
               echo "##[error]Unsupported package manager: $RESOLVED_MANAGER"
@@ -240,13 +230,16 @@ jobs:
       # Setup Package Manager
       # Installs and activates the resolved package manager.
       # ------------------------------------------------------------
+      - template: ../steps/setup-corepack.yml
+        parameters:
+          packageManager: $(resolvedPackageManager)
+          packageManagerSpec: $(resolvedPackageManagerSpec)
+
       - bash: |
           set -euo pipefail
 
           case "$PKG_MANAGER" in
             pnpm)
-              corepack enable
-              corepack prepare "$PKG_MANAGER_SPEC" --activate
               pnpm --version
               ;;
             npm)
@@ -258,8 +251,6 @@ jobs:
               npm --version
               ;;
             yarn)
-              corepack enable
-              corepack prepare "$PKG_MANAGER_SPEC" --activate
               yarn --version
               ;;
             bun)

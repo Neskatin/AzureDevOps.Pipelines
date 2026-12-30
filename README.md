@@ -10,6 +10,8 @@ Reusable Azure DevOps pipeline templates for .NET and JavaScript projects.
 
 ```text
 src/
+  steps/
+    setup-corepack.yml           # Prepare pinned pnpm or Yarn on Linux
   build/
     version.yml                 # Calculate run-name or GitVersion values for downstream jobs
     dotnet.yml                  # Build, lint, test, audit, and publish .NET artifacts
@@ -36,6 +38,10 @@ src/
 - For .NET builds: a solution or project files under the configured `rootDirectory`. `global.json` and `dotnet-tools.json` are supported when present. Microsoft Testing Platform test runs require a .NET 10 SDK, MTP-enabled test projects, and `global.json` with `test.runner` set to `Microsoft.Testing.Platform`.
 - For JavaScript builds: `package.json` under the configured `rootDirectory`. The JavaScript template supports `pnpm`, `npm`, `yarn`, and `bun`.
 - Azure Artifacts feeds or registry service connections when using the publish templates.
+
+### `src/steps/setup-corepack.yml`
+
+Prepares pnpm or Yarn for JavaScript build, Renovate, publish, and command jobs. The step installs Corepack 0.34.7, which supports Node 20.10+, Node 22.11+, and Node 24+. Pass `packageManager` to select the runner and optionally set `packageManagerSpec` to an exact version. The defaults are pnpm 10.32.0 and Yarn 4.12.0. Build and Renovate jobs honor a version pinned in `package.json`.
 
 ## Azure Artifacts Feed Scope
 
@@ -148,6 +154,7 @@ Key parameters:
 ### `src/build/dotnet.yml`
 
 Builds .NET projects, optionally runs linting and tests, validates licenses, audits NuGet packages, and publishes artifacts.
+The local tool manifest must include `nuget-license` when `lint: true` and `reportgenerator` when `test: true`. Build-only jobs with neither option enabled can run without a tool manifest, unless they need to restore a local `dotnet-ef` tool for an EF Core bundle.
 When `version.core` is supplied, the build stamps `Version` with the package-safe core and `AssemblyVersion` and `FileVersion` with `version.assembly`. It stamps `AssemblyInformationalVersion` with `version.fullSemver`. PR builds without publish targets can omit the version object. Read the versions in code from a type in the assembly:
 
 ```csharp
@@ -172,6 +179,7 @@ Supported publish modes:
 
 Use `efbundle` to create EF Core migration bundles with `dotnet ef migrations bundle`. The build agent must have `dotnet ef` available, preferably through the repo's local tool manifest. Optional target keys include `startupProject`, `context`, `framework`, `runtime`, `selfContained`, `noBuild`, and `outputName`.
 When uploaded, EF Core migration bundles use the artifact name `efbundle${jobNameSuffix}`.
+Targets with the same mode share one artifact. Use distinct project output names and distinct EF bundle filenames to keep their outputs from overlapping.
 
 ```yaml
 publishTargets:
@@ -238,6 +246,8 @@ Supported publish modes:
 - `npm`
 
 `publishTargets` defaults to `[]`. For nightly audits or validation without packaging, set `publishTargets: []` (or omit it) and omit `version`. Install, auditing, build, and enabled lint/test steps still run; no publish artifacts are created or uploaded. For PR validation that also exercises packaging, use the same targets and `version` wiring as CI, and set `publishArtifacts: false`. This runs version stamping, build, npm pack, zip, and Docker creation for the configured targets; only Azure DevOps pipeline artifact uploads are disabled.
+
+Targets with the same mode share one artifact. Standard targets copy their contents into the root of `spa${jobNameSuffix}` in target order, so a later target replaces any file at the same relative path. Use distinct output directory basenames for ZIP targets, image names for Docker targets, and package names or versions for npm targets.
 
 You can omit `version` when `publishArtifacts: false`. The template keeps package versions, and uses `$(Build.BuildId)` for zip and Docker image names when no version is supplied.
 
@@ -349,6 +359,7 @@ Key parameters:
 ### `src/publish/npm-azure-artifacts.yml`
 
 Downloads NPM package tarballs and publishes them to an Azure Artifacts NPM feed.
+With `packageManager: yarn`, the job reports the selected Yarn version and uses npm to upload the downloaded tarballs.
 
 Key parameters:
 

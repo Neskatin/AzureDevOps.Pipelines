@@ -526,21 +526,22 @@ jobs:
         displayName: 'Authenticate with Azure Artifacts'
 
       # ------------------------------------------------------------
-      # Restore .NET Local Tools
+      # Restore local tools for lint, test coverage, or EF Core bundles
       # ------------------------------------------------------------
-      - bash: |
-          set -e
-          echo "Restoring .NET local tools..."
-          dotnet tool restore
+      - ${{ if or(parameters.lint, parameters.test, containsValue(parameters.publishTargets.*.mode, 'efbundle')) }}:
+          - bash: |
+              set -e
 
-          if ! dotnet tool list --local | grep -q "nuget-license"; then
-            echo "##[error]nuget-license is not listed in .config/dotnet-tools.json. Please add it with: dotnet tool install nuget-license"
-            exit 1
-          fi
+              if [ "$LINT" != "True" ] && [ "$TEST" != "True" ] && dotnet ef --version >/dev/null 2>&1; then
+                exit 0
+              fi
 
-          echo "nuget-license found in local tools."
-        displayName: 'Restore .NET local tools'
-        workingDirectory: ${{ parameters.rootDirectory }}
+              dotnet tool restore
+            displayName: 'Restore .NET local tools'
+            workingDirectory: ${{ parameters.rootDirectory }}
+            env:
+              LINT: ${{ parameters.lint }}
+              TEST: ${{ parameters.test }}
 
       # ------------------------------------------------------------
       # Restore NuGet Dependencies
@@ -588,6 +589,11 @@ jobs:
       - ${{ if eq(parameters.lint, true) }}:
           - bash: |
               set -e
+
+              if ! dotnet tool list --local | grep -q "nuget-license"; then
+                echo "##[error]nuget-license is not listed in the local tool manifest. Add it with: dotnet tool install nuget-license"
+                exit 1
+              fi
 
               LICENSE_ARGS="-i $SOLUTION_FILE --include-transitive"
               LICENSE_ARGS="$LICENSE_ARGS --allowed-license-types license-whitelist.json"
@@ -752,7 +758,7 @@ jobs:
       # ============================================================
       # Publish Targets Loop
       # Iterates over each entry in publishTargets and runs the
-      # appropriate publish + upload steps based on mode.
+      # appropriate packaging steps based on mode.
       # ============================================================
       - ${{ each target in parameters.publishTargets }}:
           # ------------------------------------------------------------
@@ -793,14 +799,6 @@ jobs:
                   STAGING_DIR: $(Build.ArtifactStagingDirectory)/staging
                   SEMVER_CORE: $(semverCore)
                   PROJECTS: ${{ target.projects }}
-
-              - ${{ if eq(parameters.publishArtifacts, true) }}:
-                  - task: PublishPipelineArtifact@1
-                    displayName: 'Upload standard artifacts: ${{ target.projects }}'
-                    inputs:
-                      targetPath: '$(Build.ArtifactStagingDirectory)/staging'
-                      artifact: 'dotnet${{ parameters.jobNameSuffix }}'
-                      publishLocation: 'pipeline'
 
           # ------------------------------------------------------------
           # Publish: zip (${{ target.projects }})
@@ -858,14 +856,6 @@ jobs:
                   BUILD_ID: $(Build.BuildId)
                   PROJECTS: ${{ target.projects }}
 
-              - ${{ if eq(parameters.publishArtifacts, true) }}:
-                  - task: PublishPipelineArtifact@1
-                    displayName: 'Upload zip artifacts: ${{ target.projects }}'
-                    inputs:
-                      targetPath: '$(Build.ArtifactStagingDirectory)/zip'
-                      artifact: 'zip${{ parameters.jobNameSuffix }}'
-                      publishLocation: 'pipeline'
-
           # ------------------------------------------------------------
           # Publish: nuget (${{ target.projects }})
           # ------------------------------------------------------------
@@ -910,14 +900,6 @@ jobs:
                   SEMVER_CORE: $(semverCore)
                   INCLUDE_SYMBOLS: ${{ coalesce(target.includeSymbols, true) }}
                   PROJECTS: ${{ target.projects }}
-
-              - ${{ if eq(parameters.publishArtifacts, true) }}:
-                  - task: PublishPipelineArtifact@1
-                    displayName: 'Upload NuGet packages: ${{ target.projects }}'
-                    inputs:
-                      targetPath: '$(Build.ArtifactStagingDirectory)/packages'
-                      artifact: 'nuget-packages${{ parameters.jobNameSuffix }}'
-                      publishLocation: 'pipeline'
 
           # ------------------------------------------------------------
           # Publish: efbundle (${{ target.projects }})
@@ -1021,14 +1003,6 @@ jobs:
                   NO_BUILD: ${{ coalesce(target.noBuild, true) }}
                   OUTPUT_NAME: ${{ coalesce(target.outputName, '') }}
 
-              - ${{ if eq(parameters.publishArtifacts, true) }}:
-                  - task: PublishPipelineArtifact@1
-                    displayName: 'Upload EF Core migration bundles: ${{ target.projects }}'
-                    inputs:
-                      targetPath: '$(Build.ArtifactStagingDirectory)/efbundle'
-                      artifact: 'efbundle${{ parameters.jobNameSuffix }}'
-                      publishLocation: 'pipeline'
-
           # ------------------------------------------------------------
           # Publish: docker (${{ target.projects }})
           # ------------------------------------------------------------
@@ -1070,10 +1044,46 @@ jobs:
                   BUILD_ID: $(Build.BuildId)
                   PROJECTS: ${{ target.projects }}
 
-              - ${{ if eq(parameters.publishArtifacts, true) }}:
-                  - task: PublishPipelineArtifact@1
-                    displayName: 'Upload Docker image artifacts: ${{ target.projects }}'
-                    inputs:
-                      targetPath: '$(Build.ArtifactStagingDirectory)/docker'
-                      artifact: 'docker${{ parameters.jobNameSuffix }}'
-                      publishLocation: 'pipeline'
+      # ------------------------------------------------------------
+      # Upload each artifact once after all its targets are staged
+      # ------------------------------------------------------------
+      # Upload all standard outputs.
+      - ${{ if and(eq(parameters.publishArtifacts, true), containsValue(parameters.publishTargets.*.mode, 'standard')) }}:
+          - task: PublishPipelineArtifact@1
+            displayName: 'Upload standard artifacts'
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/staging'
+              artifact: 'dotnet${{ parameters.jobNameSuffix }}'
+              publishLocation: 'pipeline'
+      # Upload all zip outputs.
+      - ${{ if and(eq(parameters.publishArtifacts, true), containsValue(parameters.publishTargets.*.mode, 'zip')) }}:
+          - task: PublishPipelineArtifact@1
+            displayName: 'Upload zip artifacts'
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/zip'
+              artifact: 'zip${{ parameters.jobNameSuffix }}'
+              publishLocation: 'pipeline'
+      # Upload all nuget outputs.
+      - ${{ if and(eq(parameters.publishArtifacts, true), containsValue(parameters.publishTargets.*.mode, 'nuget')) }}:
+          - task: PublishPipelineArtifact@1
+            displayName: 'Upload nuget artifacts'
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/packages'
+              artifact: 'nuget-packages${{ parameters.jobNameSuffix }}'
+              publishLocation: 'pipeline'
+      # Upload all efbundle outputs.
+      - ${{ if and(eq(parameters.publishArtifacts, true), containsValue(parameters.publishTargets.*.mode, 'efbundle')) }}:
+          - task: PublishPipelineArtifact@1
+            displayName: 'Upload efbundle artifacts'
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/efbundle'
+              artifact: 'efbundle${{ parameters.jobNameSuffix }}'
+              publishLocation: 'pipeline'
+      # Upload all docker outputs.
+      - ${{ if and(eq(parameters.publishArtifacts, true), containsValue(parameters.publishTargets.*.mode, 'docker')) }}:
+          - task: PublishPipelineArtifact@1
+            displayName: 'Upload docker artifacts'
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/docker'
+              artifact: 'docker${{ parameters.jobNameSuffix }}'
+              publishLocation: 'pipeline'

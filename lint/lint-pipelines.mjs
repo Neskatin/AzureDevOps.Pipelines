@@ -17,7 +17,8 @@
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, globSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import languageService from 'azure-pipelines-language-service';
@@ -170,7 +171,7 @@ async function installShellCheck() {
   return binary;
 }
 
-function checkBash(document, lineOf, shellcheck) {
+function checkBash(document, lineOf, shellcheck, scriptPath) {
   const problems = [];
   visit(document, {
     Pair(_, { key, value }) {
@@ -183,8 +184,9 @@ function checkBash(document, lineOf, shellcheck) {
         .replace(/\$\(\w+(?:\.\w+)+\)/g, (match) => 'X'.repeat(match.length));
 
       // SC2153 (possible misspelling): variables come from the step's env block
-      const args = ['--shell=bash', '--severity=info', '--exclude=SC2153', '--format=json', '-'];
-      const result = spawnSync(shellcheck, args, { input: script, encoding: 'utf8' });
+      writeFileSync(scriptPath, script);
+      const args = ['--shell=bash', '--severity=info', '--exclude=SC2153', '--format=json', scriptPath];
+      const result = spawnSync(shellcheck, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
       if (result.error) throw result.error;
       if (result.status > 1) throw new Error(`ShellCheck failed: ${result.stderr}`);
 
@@ -205,28 +207,34 @@ const files = process.argv.length > 2 ? process.argv.slice(2) : globSync('src/**
 if (files.length === 0) throw new Error('No templates found');
 
 const shellcheck = await installShellCheck();
+const scriptDirectory = mkdtempSync(join(tmpdir(), 'azure-pipelines-lint-'));
+const scriptPath = join(scriptDirectory, 'step.bash');
 let count = 0;
-for (const file of files) {
-  const text = readFileSync(process.argv.length > 2 ? file : join(ROOT, file), 'utf8');
-  const lineCounter = new LineCounter();
-  const document = parseDocument(text, { lineCounter });
-  const lineOf = (offset) => lineCounter.linePos(offset).line;
+try {
+  for (const file of files) {
+    const text = readFileSync(process.argv.length > 2 ? file : join(ROOT, file), 'utf8');
+    const lineCounter = new LineCounter();
+    const document = parseDocument(text, { lineCounter });
+    const lineOf = (offset) => lineCounter.linePos(offset).line;
 
-  const problems = document.errors.map(({ pos, message }) => ({
-    line: lineOf(pos[0]),
-    message: message.split('\n')[0],
-  }));
-  // The other checks need a valid document
-  if (problems.length === 0) {
-    problems.push(
-      ...(await checkSchema(file, text)),
-      ...checkParameters(document, text, lineOf),
-      ...checkBash(document, lineOf, shellcheck),
-    );
+    const problems = document.errors.map(({ pos, message }) => ({
+      line: lineOf(pos[0]),
+      message: message.split('\n')[0],
+    }));
+    // The other checks need a valid document
+    if (problems.length === 0) {
+      problems.push(
+        ...(await checkSchema(file, text)),
+        ...checkParameters(document, text, lineOf),
+        ...checkBash(document, lineOf, shellcheck, scriptPath),
+      );
+    }
+
+    count += problems.length;
+    for (const { line, message } of problems.sort((a, b) => a.line - b.line)) console.log(`${file}:${line} ${message}`);
   }
-
-  count += problems.length;
-  for (const { line, message } of problems.sort((a, b) => a.line - b.line)) console.log(`${file}:${line} ${message}`);
+} finally {
+  rmSync(scriptDirectory, { recursive: true, force: true });
 }
 
 console.log(

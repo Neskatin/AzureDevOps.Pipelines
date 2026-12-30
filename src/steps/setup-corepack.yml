@@ -1,0 +1,62 @@
+# ============================================================
+# Pipeline: setup-corepack.yml
+#
+# Purpose:
+#   Installs Corepack and prepares pnpm or Yarn for subsequent steps.
+#
+# Supports:
+#   - Microsoft Hosted Agents (Linux)
+#   - Self Hosted Agents (Linux)
+#
+# Features:
+#   - Uses an agent-local installation even when Node bundles Corepack
+#   - Uses a pinned package manager unless a version is supplied
+#
+# Parameters:
+#   - packageManager
+#   - packageManagerSpec
+#
+# Usage:
+#   steps:
+#     - template: ../steps/setup-corepack.yml
+#       parameters:
+#         packageManager: pnpm
+#         packageManagerSpec: pnpm@10.32.0
+# ============================================================
+
+parameters:
+  # Name of the selected package manager. Other managers skip setup.
+  - name: packageManager
+    type: string
+
+  # Package manager and version, for example pnpm@10.32.0.
+  - name: packageManagerSpec
+    type: string
+    default: ''
+
+steps:
+  # ------------------------------------------------------------
+  # Install Corepack and the selected package manager
+  # ------------------------------------------------------------
+  - bash: |
+      set -euo pipefail
+
+      case "$PKG_MANAGER" in
+        pnpm) default_spec="pnpm@10.32.0" ;;
+        yarn) default_spec="yarn@4.12.0" ;;
+        *) exit 0 ;;
+      esac
+
+      if [ -z "$PKG_MANAGER_SPEC" ] || [ "$PKG_MANAGER_SPEC" = "$PKG_MANAGER" ]; then
+        PKG_MANAGER_SPEC="$default_spec"
+      fi
+
+      tool_dir=$(mktemp -d "$AGENT_TEMPDIRECTORY/corepack.XXXXXX")
+      npm install --global --prefix "$tool_dir" corepack@0.34.7
+      "$tool_dir/bin/corepack" enable --install-directory "$tool_dir/bin" "$PKG_MANAGER"
+      "$tool_dir/bin/corepack" install --global "$PKG_MANAGER_SPEC"
+      echo "##vso[task.prependpath]$tool_dir/bin"
+    displayName: 'Prepare pnpm or Yarn with Corepack'
+    env:
+      PKG_MANAGER: ${{ parameters.packageManager }}
+      PKG_MANAGER_SPEC: ${{ parameters.packageManagerSpec }}
