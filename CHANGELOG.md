@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ### Changed
 
+- `src/build/javascript.yml` audits with the package manager's own command and falls back to `npm audit` when it has none.
+- The `npmAudit` parameter in `src/build/javascript.yml` is now called `audit`.
 - Templates are referenced with `type: github` and a GitHub service connection.
 - VSTest runs in `src/build/dotnet.yml` write one TRX file per test project and target framework.
 - The default `gitUserEmail` in `src/build/renovate.yml` is `renovate@noreply.local`.

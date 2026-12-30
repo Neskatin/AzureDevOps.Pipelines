@@ -13,6 +13,7 @@
 # Features:
 #   - Installs dependencies via package.json packageManager when present, otherwise selected package manager
 #   - Runs linting and license validation
+#   - Audits dependencies with the package manager's own audit command, otherwise npm audit
 #   - Runs unit tests and publishes test results with code coverage
 #   - Downloads and copies optional pre-build artifacts
 #   - Stamps semantic version into package.json, version.json, and HTML files
@@ -25,7 +26,7 @@
 #   - packageManager (pnpm | npm | yarn | bun)
 #   - lint
 #   - test
-#   - npmAudit (enabled, mode, failBuild, level)
+#   - audit (enabled, mode, failBuild, level)
 #   - preBuildArtifacts (list of { artifactName, sourcePath?, targetPath?, contents?, cleanTargetFolder?, overWrite? })
 #   - publishTargets (list of { mode, outputPath?, packageName? })
 #   - publishArtifacts
@@ -43,7 +44,7 @@
 #         packageManager: 'pnpm'
 #         lint: true
 #         test: true
-#         npmAudit:
+#         audit:
 #           enabled: true
 #           mode: direct
 #           failBuild: false
@@ -118,14 +119,14 @@ parameters:
     type: boolean
     default: true
 
-  # NPM vulnerability audit settings
-  # Controls whether and how npm audit performs security auditing.
-  #   - enabled:   Enable or disable NPM audit after install
+  # Vulnerability audit settings
+  # Uses the audit command of the resolved package manager. Versions without one fall back to npm audit.
+  #   - enabled:   Enable or disable the audit after install
   #   - mode:      Audit scope — 'direct' (direct dependencies only) or 'all' (including transitive)
-  #   - failBuild: Treat audit findings as errors and fail the build
+  #   - failBuild: Fail the build on audit findings or when the audit cannot run
   #   - level:     Minimum severity to report — 'low', 'moderate', 'high', or 'critical'
-  - name: npmAudit
-    displayName: 'NPM audit settings'
+  - name: audit
+    displayName: 'Vulnerability audit settings'
     type: object
     default:
       enabled: true
@@ -676,97 +677,168 @@ jobs:
           PKG_MANAGER: $(resolvedPackageManager)
 
       # ------------------------------------------------------------
-      # NPM Vulnerability Audit (Only if Audit Enabled)
-      # Runs npm audit and filters results based on mode:
-      #   - direct: only fails on vulnerabilities in packages listed
-      #             in package.json (uses isDirect field from JSON output)
-      #   - all:    fails on any vulnerability including transitive
+      # Vulnerability Audit (Only if Audit Enabled)
+      # Runs the audit command of the resolved package manager. Versions
+      # without one (bun < 1.2.15, yarn 2.0 - 2.3) fall back to npm audit
+      # on the installed node_modules.
+      # Counts vulnerable packages based on mode:
+      #   - direct: only packages listed in a package.json of the project
+      #   - all:    every package including transitive dependencies
       # ------------------------------------------------------------
-      - ${{ if eq(parameters.npmAudit.enabled, true) }}:
+      - ${{ if eq(parameters.audit.enabled, true) }}:
           - bash: |
-              set -e
+              set -euo pipefail
 
-              echo "Running vulnerability audit (mode: $AUDIT_MODE, level: $AUDIT_LEVEL, failBuild: $AUDIT_FAIL_BUILD)"
+              case "$AUDIT_LEVEL" in
+                low|moderate|high|critical) ;;
+                *)
+                  echo "##[error]Unsupported audit.level: $AUDIT_LEVEL"
+                  exit 1
+                  ;;
+              esac
 
-              # Always run full audit and capture JSON — exit code is handled manually
-              AUDIT_JSON=$(npm audit --json 2>/dev/null || true)
-
-              if [ -z "$AUDIT_JSON" ] || [ "$AUDIT_JSON" = "{}" ]; then
-                echo "No audit output returned."
+              # Stops the step when the audit gave no usable result
+              audit_unavailable() {
+                cat "$AUDIT_ERR" >&2
+                if [ "$AUDIT_FAIL_BUILD" = "True" ]; then
+                  echo "##[error]$1 Failing the build."
+                  exit 1
+                fi
+                echo "##[warning]$1 Dependencies were NOT audited."
                 exit 0
-              fi
-
-              SEVERITY_ORDER="low moderate high critical"
-
-              # Returns 1 if $1 severity meets or exceeds $2 threshold
-              meets_level() {
-                local sev="$1"
-                local threshold="$2"
-                local found_threshold=0
-                for s in $SEVERITY_ORDER; do
-                  if [ "$s" = "$threshold" ]; then found_threshold=1; fi
-                  if [ "$found_threshold" -eq 1 ] && [ "$s" = "$sev" ]; then return 0; fi
-                done
-                return 1
               }
 
-              if [ "$AUDIT_MODE" = "direct" ]; then
-                # Filter to direct dependencies only using isDirect field
-                DIRECT_COUNT=$(echo "$AUDIT_JSON" | jq \
-                  --arg level "$AUDIT_LEVEL" \
-                  '[.vulnerabilities | to_entries[]
-                    | select(.value.isDirect == true)
-                    | select(.value.severity as $s |
-                        ["low","moderate","high","critical"]
-                        | index($level) as $li
-                        | index($s) as $si
-                        | $si != null and $si >= $li)
-                  ] | length')
+              # Returns 0 if version $1 is at least version $2
+              version_gte() {
+                [ "$(printf '%s\n' "$2" "$1" | sort -V | head -n 1)" = "$2" ]
+              }
 
-                TRANSITIVE_COUNT=$(echo "$AUDIT_JSON" | jq \
-                  '[.vulnerabilities | to_entries[]
-                    | select(.value.isDirect == false or .value.isDirect == null)
-                  ] | length')
+              PM_VERSION=$("$PKG_MANAGER" --version)
 
-                echo "Direct vulnerabilities at or above '$AUDIT_LEVEL': $DIRECT_COUNT"
-                echo "Transitive vulnerabilities (informational only):   $TRANSITIVE_COUNT"
-
-                if [ "$TRANSITIVE_COUNT" -gt 0 ]; then
-                  echo "##[warning]$TRANSITIVE_COUNT transitive vulnerability/vulnerabilities found — these are owned by your dependencies' authors and cannot be fixed directly."
-                fi
-
-                FAIL_COUNT=$DIRECT_COUNT
-              else
-                # All mode — count everything at or above the threshold
-                FAIL_COUNT=$(echo "$AUDIT_JSON" | jq \
-                  --arg level "$AUDIT_LEVEL" \
-                  '[.vulnerabilities | to_entries[]
-                    | select(.value.severity as $s |
-                        ["low","moderate","high","critical"]
-                        | index($level) as $li
-                        | index($s) as $si
-                        | $si != null and $si >= $li)
-                  ] | length')
-
-                echo "Total vulnerabilities at or above '$AUDIT_LEVEL': $FAIL_COUNT"
-              fi
-
-              if [ "$FAIL_COUNT" -gt 0 ]; then
-                if [ "$AUDIT_FAIL_BUILD" = "True" ]; then
-                  echo "##[error]$FAIL_COUNT vulnerability/vulnerabilities found at level '$AUDIT_LEVEL'. Failing the build."
+              # Select the audit command and its output format
+              AUDIT_FORMAT="$PKG_MANAGER"
+              case "$PKG_MANAGER" in
+                pnpm)
+                  AUDIT_CMD=(pnpm audit --json)
+                  ;;
+                npm)
+                  AUDIT_CMD=(npm audit --json)
+                  ;;
+                yarn)
+                  if ! version_gte "$PM_VERSION" "2.0.0"; then
+                    AUDIT_FORMAT="yarn-classic"
+                    AUDIT_CMD=(yarn audit --json)
+                  elif version_gte "$PM_VERSION" "2.4.0"; then
+                    AUDIT_CMD=(yarn npm audit --all --recursive --json)
+                  else
+                    AUDIT_FORMAT="npm-fallback"
+                  fi
+                  ;;
+                bun)
+                  if version_gte "$PM_VERSION" "1.2.15"; then
+                    AUDIT_CMD=(bun audit --json)
+                  else
+                    AUDIT_FORMAT="npm-fallback"
+                  fi
+                  ;;
+                *)
+                  echo "##[error]Unsupported package manager: $PKG_MANAGER"
                   exit 1
+                  ;;
+              esac
+
+              AUDIT_OUT=$(mktemp)
+              AUDIT_ERR=$(mktemp)
+              trap 'rm -f "$AUDIT_OUT" "$AUDIT_ERR"' EXIT
+
+              if [ "$AUDIT_FORMAT" = "npm-fallback" ]; then
+                echo "$PKG_MANAGER $PM_VERSION has no audit command. Falling back to npm audit."
+                if [ ! -d node_modules ]; then
+                  audit_unavailable "npm audit needs a node_modules directory, but none exists."
+                fi
+                AUDIT_FORMAT="npm"
+                AUDIT_CMD=(npm audit --json --no-package-lock)
+              fi
+
+              echo "Running '${AUDIT_CMD[*]}' (mode: $AUDIT_MODE, level: $AUDIT_LEVEL, failBuild: $AUDIT_FAIL_BUILD)"
+
+              # Audit commands also exit non-zero when they find vulnerabilities
+              AUDIT_EXIT=0
+              "${AUDIT_CMD[@]}" > "$AUDIT_OUT" 2> "$AUDIT_ERR" || AUDIT_EXIT=$?
+
+              # Only yarn 4+ reports a clean result as empty output
+              if [ ! -s "$AUDIT_OUT" ] && { [ "$AUDIT_FORMAT" != "yarn" ] || [ "$AUDIT_EXIT" -ne 0 ]; }; then
+                audit_unavailable "The audit returned no output (exit code $AUDIT_EXIT)."
+              fi
+
+              # Normalize the output to a list of { name, severity }
+              if ! FINDINGS=$(jq -s --arg format "$AUDIT_FORMAT" '
+                def advisories: .advisories[] | {name: .module_name, severity};
+                if any(.[]; type != "object" or (.error | type) == "object" or .type == "error") then
+                  error("audit reported an error")
+                elif $format == "npm" then
+                  [.[0].vulnerabilities | to_entries[] | {name: .key, severity: .value.severity}]
+                elif $format == "pnpm" then
+                  [.[0] | advisories]
+                elif $format == "yarn-classic" then
+                  if any(.[]; .type == "auditSummary") then
+                    [.[] | select(.type == "auditAdvisory") | .data.advisory | {name: .module_name, severity}]
+                  else
+                    error("audit summary is missing")
+                  end
+                elif $format == "yarn" then
+                  # yarn 4+ also lists deprecations, which have no numeric ID
+                  [.[] | if has("advisories") then advisories
+                         else select(.children.ID | type == "number") | {name: .value, severity: .children.Severity} end]
                 else
-                  echo "##[warning]$FAIL_COUNT vulnerability/vulnerabilities found at level '$AUDIT_LEVEL', but failBuild is disabled."
+                  [.[0] | to_entries[] | {name: .key, severity: .value[].severity}]
+                end' "$AUDIT_OUT" 2>> "$AUDIT_ERR"); then
+                head -c 2000 "$AUDIT_OUT"
+                echo
+                audit_unavailable "The audit failed (exit code $AUDIT_EXIT)."
+              fi
+
+              # Collect direct dependencies of the root and all workspace packages, resolving npm: aliases
+              DIRECT_NAMES=$(find . -name node_modules -prune -o -name package.json -type f -exec cat {} + | jq -s '
+                [.[] | (.dependencies, .devDependencies, .optionalDependencies) // {} | to_entries[]
+                  | .key, (.value | strings | capture("^npm:(?<name>@?[^@]+)").name)] | unique')
+
+              # Count vulnerable packages at or above the level, split into direct and transitive
+              COUNTS=$(jq -rn --argjson findings "$FINDINGS" --argjson direct "$DIRECT_NAMES" --arg level "$AUDIT_LEVEL" '
+                {low: 1, moderate: 2, high: 3, critical: 4} as $rank
+                | [$findings[] | select(($rank[.severity | ascii_downcase] // 0) >= $rank[$level]) | .name]
+                | unique
+                | (. - $direct) as $transitive
+                | "\(length - ($transitive | length)) \($transitive | length)"')
+              read -r DIRECT_COUNT TRANSITIVE_COUNT <<< "$COUNTS"
+
+              echo "Vulnerable direct packages at or above '$AUDIT_LEVEL':     $DIRECT_COUNT"
+              echo "Vulnerable transitive packages at or above '$AUDIT_LEVEL': $TRANSITIVE_COUNT"
+
+              if [ "$AUDIT_MODE" = "direct" ]; then
+                FAIL_COUNT=$DIRECT_COUNT
+                if [ "$TRANSITIVE_COUNT" -gt 0 ]; then
+                  echo "##[warning]$TRANSITIVE_COUNT vulnerable transitive package(s) found. They do not fail the build in 'direct' mode."
                 fi
               else
-                echo "Vulnerability audit passed — no issues found at level '$AUDIT_LEVEL'."
+                FAIL_COUNT=$((DIRECT_COUNT + TRANSITIVE_COUNT))
               fi
-            displayName: 'Run NPM vulnerability audit'
+
+              if [ "$FAIL_COUNT" -eq 0 ]; then
+                echo "Vulnerability audit passed — no issues found at level '$AUDIT_LEVEL'."
+              elif [ "$AUDIT_FAIL_BUILD" = "True" ]; then
+                echo "##[error]$FAIL_COUNT vulnerable package(s) found at level '$AUDIT_LEVEL'. Failing the build."
+                exit 1
+              else
+                echo "##[warning]$FAIL_COUNT vulnerable package(s) found at level '$AUDIT_LEVEL', but failBuild is disabled."
+              fi
+            displayName: 'Run vulnerability audit'
             workingDirectory: ${{ parameters.rootDirectory }}
             env:
-              AUDIT_MODE: ${{ parameters.npmAudit.mode }}
-              AUDIT_LEVEL: ${{ parameters.npmAudit.level }}
-              AUDIT_FAIL_BUILD: ${{ parameters.npmAudit.failBuild }}
+              PKG_MANAGER: $(resolvedPackageManager)
+              AUDIT_MODE: ${{ parameters.audit.mode }}
+              AUDIT_LEVEL: ${{ parameters.audit.level }}
+              AUDIT_FAIL_BUILD: ${{ parameters.audit.failBuild }}
 
       # ------------------------------------------------------------
       # Check for License Violations (Only if Linting Enabled)

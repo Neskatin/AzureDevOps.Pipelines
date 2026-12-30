@@ -228,7 +228,7 @@ Key parameters:
 
 ### `src/build/javascript.yml`
 
-Builds JavaScript projects, installs dependencies with the configured package manager, optionally runs linting and tests, audits NPM dependencies, stamps version files, and publishes artifacts.
+Builds JavaScript projects, installs dependencies with the configured package manager, optionally runs linting and tests, audits dependencies, stamps version files, and publishes artifacts.
 On `main` and `master`, the template overwrites `.npmrc` files so packages resolve only from `artifactsFeed`. Other branches retain their existing NPM source configuration. A root `.npmrc` is authenticated with Azure Artifacts when present.
 
 Supported package managers:
@@ -237,6 +237,8 @@ Supported package managers:
 - `npm`
 - `yarn`
 - `bun`
+
+The audit uses the package manager's own command: `pnpm audit`, `npm audit`, `yarn npm audit` (`yarn audit` for yarn 1), or `bun audit`. Versions without one (bun before 1.2.15, yarn 2.0 to 2.3) fall back to `npm audit` on the installed `node_modules`. If the audit cannot run, the step logs a warning, or fails when `audit.failBuild` is `true`.
 
 Supported publish modes:
 
@@ -262,7 +264,7 @@ Key parameters:
 | `packageManager`    | `pnpm`                             | Package manager to use unless `package.json` defines `packageManager`.                                                                                             |
 | `lint`              | `true`                             | Run linting and license validation.                                                                                                                                |
 | `test`              | `true`                             | Run unit tests and publish test results.                                                                                                                           |
-| `npmAudit`          | enabled, direct, non-failing, high | NPM vulnerability audit settings.                                                                                                                                  |
+| `audit`             | enabled, direct, non-failing, high | Vulnerability audit settings: `enabled`, `mode`, `failBuild`, and `level`.                                                                                         |
 | `preBuildArtifacts` | `[]`                               | Pipeline artifacts to download and copy before build steps. Supports `artifactName`, `sourcePath`, `targetPath`, `contents`, `cleanTargetFolder`, and `overWrite`. |
 | `publishTargets`    | `[]`                               | List of artifact publish targets. Empty skips packaging and artifact uploads, suitable for nightly audits.                                                         |
 | `publishArtifacts`  | `true`                             | Upload created artifacts as pipeline artifacts.                                                                                                                    |
