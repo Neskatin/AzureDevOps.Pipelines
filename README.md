@@ -351,7 +351,7 @@ Key parameters:
 | Parameter       | Default                    | Description                                                                                       |
 |-----------------|----------------------------|---------------------------------------------------------------------------------------------------|
 | `artifactName`  | `nuget-packages`           | Pipeline artifact containing NuGet packages.                                                      |
-| `skipDuplicate` | `true`                     | Skip packages that already exist in the feed.                                                     |
+| `skipDuplicate` | `true`                     | Skip packages that already exist in the feed. Other push errors still fail the job.               |
 | `feedName`      | current project/repository | Optional override: `FeedName` for organization scope or `ProjectName/FeedName` for project scope. |
 | `dotnetVersion` | `8.x`                      | .NET SDK version used by the publish job.                                                         |
 | `dependsOn`     | `[]`                       | Jobs this publish job depends on.                                                                 |
@@ -408,6 +408,17 @@ Key parameters:
 ### `src/publish/docker-registry.yml`
 
 Downloads Docker image tar artifacts, loads them, retags them with semantic version metadata, and pushes them to a registry.
+
+When an artifact contains several images, the template publishes the one whose name matches `imageName`. Set `sourceImage` when the built image has a different name. The job fails if no image, or more than one, matches.
+
+```yaml
+images:
+  - artifactName: 'docker'
+    imageName: 'my-api'
+    sourceImage: 'myapi' # name inside the artifact, with or without tag
+  - artifactName: 'docker'
+    imageName: 'my-worker'
+```
 
 Key parameters:
 
@@ -487,7 +498,7 @@ Examples:
     jobNameSuffix: '_prod'
 ```
 
-The template always reads the latest value from EF Core's standard `__EFMigrationsHistory.MigrationId` before running the bundle and exports it from the `migrationState` step as `efBundleCurrentMigration`. If the table has no rows, it exports `0`, which EF Core uses as the rollback target for removing all applied migrations. SQL Server is the default provider; set `databaseProvider` only for PostgreSQL or MySQL.
+The template always reads the latest value from EF Core's standard `__EFMigrationsHistory.MigrationId` before running the bundle and exports it from the `migrationState` step as `efBundleCurrentMigration`. If the table does not exist yet or has no rows, it exports `0`, which EF Core uses as the rollback target for removing all applied migrations. SQL Server is the default provider; set `databaseProvider` only for PostgreSQL or MySQL.
 
 Use `targetMigration` to run the same template as a rollback job:
 
@@ -498,7 +509,7 @@ Use `targetMigration` to run the same template as a rollback job:
     - stage_deploy_api_prod
   condition: failed('stage_deploy_api_prod')
   variables:
-    rollbackMigration: $[ stageDependencies.stage_deploy_database_prod.job_run_efbundle_prod.outputs['migrationState.efBundleCurrentMigration'] ]
+    rollbackMigration: $[ stageDependencies.stage_deploy_database_prod.job_run_efbundle_prod.outputs['job_run_efbundle_prod.migrationState.efBundleCurrentMigration'] ]
   jobs:
     - template: src/deploy/run-efbundle.yml@templates
       parameters:

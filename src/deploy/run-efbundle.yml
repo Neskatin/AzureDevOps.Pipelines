@@ -294,7 +294,7 @@ jobs:
                         exit 1
                       fi
 
-                      query="SET NOCOUNT ON; SELECT TOP (1) [MigrationId] FROM [__EFMigrationsHistory] ORDER BY [MigrationId] DESC;"
+                      query="SET NOCOUNT ON; IF OBJECT_ID(N'[__EFMigrationsHistory]', N'U') IS NOT NULL SELECT TOP (1) [MigrationId] FROM [__EFMigrationsHistory] ORDER BY [MigrationId] DESC;"
 
                       if [ -n "$username" ]; then
                         sqlcmd -b -r 1 -h -1 -W -C -S "$server" -d "$database" -U "$username" -P "$password" -Q "$query"
@@ -309,7 +309,7 @@ jobs:
                         exit 1
                       fi
 
-                      local host port database username password query
+                      local host port database username password query history_table
                       query="select \"MigrationId\" from \"__EFMigrationsHistory\" order by \"MigrationId\" desc limit 1;"
                       host="$(get_first_connection_value 'Host' 'Server' 'Data Source' || true)"
                       port="$(get_first_connection_value 'Port' || true)"
@@ -318,7 +318,7 @@ jobs:
                       password="$(get_first_connection_value 'Password' 'PWD' || true)"
 
                       if [ -n "$host" ] && [ -n "$database" ]; then
-                        psql_args=(-tA --host="$host" --dbname="$database" -c "$query")
+                        psql_args=(-tA --host="$host" --dbname="$database")
                         if [ -n "$port" ]; then
                           psql_args+=(--port="$port")
                         fi
@@ -326,9 +326,15 @@ jobs:
                           psql_args+=(--username="$username")
                         fi
 
-                        PGPASSWORD="$password" psql "${psql_args[@]}"
+                        export PGPASSWORD="$password"
                       else
-                        psql "$CONNECTION_STRING" -tA -c "$query"
+                        psql_args=("$CONNECTION_STRING" -tA)
+                      fi
+
+                      # The history table does not exist before the first deployment
+                      history_table="$(psql "${psql_args[@]}" -c "select to_regclass('\"__EFMigrationsHistory\"');")"
+                      if [ -n "$history_table" ]; then
+                        psql "${psql_args[@]}" -c "$query"
                       fi
                     }
 
@@ -338,7 +344,7 @@ jobs:
                         exit 1
                       fi
 
-                      local host port database username password query
+                      local host port database username password query history_table
                       host="$(get_first_connection_value 'Server' 'Host' 'Data Source' || true)"
                       port="$(get_first_connection_value 'Port' || true)"
                       database="$(get_first_connection_value 'Database' 'Initial Catalog' || true)"
@@ -352,7 +358,7 @@ jobs:
 
                       query="select \`MigrationId\` from \`__EFMigrationsHistory\` order by \`MigrationId\` desc limit 1;"
 
-                      mysql_args=(--batch --skip-column-names --host="$host" --database="$database" --execute="$query")
+                      mysql_args=(--batch --skip-column-names --host="$host" --database="$database")
                       if [ -n "$port" ]; then
                         mysql_args+=(--port="$port")
                       fi
@@ -363,7 +369,11 @@ jobs:
                         mysql_args+=(--password="$password")
                       fi
 
-                      mysql "${mysql_args[@]}"
+                      # The history table does not exist before the first deployment
+                      history_table="$(mysql "${mysql_args[@]}" --execute="select table_name from information_schema.tables where table_schema = database() and table_name = '__EFMigrationsHistory';")"
+                      if [ -n "$history_table" ]; then
+                        mysql "${mysql_args[@]}" --execute="$query"
+                      fi
                     }
 
                     OUTPUT_FILE="$(Agent.TempDirectory)/efbundle-current-migration.txt"
@@ -483,7 +493,7 @@ jobs:
                           exit 1
                         fi
 
-                        query="SET NOCOUNT ON; SELECT TOP (1) [MigrationId] FROM [__EFMigrationsHistory] ORDER BY [MigrationId] DESC;"
+                        query="SET NOCOUNT ON; IF OBJECT_ID(N'[__EFMigrationsHistory]', N'U') IS NOT NULL SELECT TOP (1) [MigrationId] FROM [__EFMigrationsHistory] ORDER BY [MigrationId] DESC;"
 
                         if [ -n "$username" ]; then
                           sqlcmd -b -r 1 -h -1 -W -C -S "$server" -d "$database" -U "$username" -P "$password" -Q "$query"
@@ -498,7 +508,7 @@ jobs:
                           exit 1
                         fi
 
-                        local host port database username password query
+                        local host port database username password query history_table
                         query="select \"MigrationId\" from \"__EFMigrationsHistory\" order by \"MigrationId\" desc limit 1;"
                         host="$(get_first_connection_value 'Host' 'Server' 'Data Source' || true)"
                         port="$(get_first_connection_value 'Port' || true)"
@@ -507,7 +517,7 @@ jobs:
                         password="$(get_first_connection_value 'Password' 'PWD' || true)"
 
                         if [ -n "$host" ] && [ -n "$database" ]; then
-                          psql_args=(-tA --host="$host" --dbname="$database" -c "$query")
+                          psql_args=(-tA --host="$host" --dbname="$database")
                           if [ -n "$port" ]; then
                             psql_args+=(--port="$port")
                           fi
@@ -515,9 +525,15 @@ jobs:
                             psql_args+=(--username="$username")
                           fi
 
-                          PGPASSWORD="$password" psql "${psql_args[@]}"
+                          export PGPASSWORD="$password"
                         else
-                          psql "$CONNECTION_STRING" -tA -c "$query"
+                          psql_args=("$CONNECTION_STRING" -tA)
+                        fi
+
+                        # The history table does not exist before the first deployment
+                        history_table="$(psql "${psql_args[@]}" -c "select to_regclass('\"__EFMigrationsHistory\"');")"
+                        if [ -n "$history_table" ]; then
+                          psql "${psql_args[@]}" -c "$query"
                         fi
                       }
 
@@ -527,7 +543,7 @@ jobs:
                           exit 1
                         fi
 
-                        local host port database username password query
+                        local host port database username password query history_table
                         host="$(get_first_connection_value 'Server' 'Host' 'Data Source' || true)"
                         port="$(get_first_connection_value 'Port' || true)"
                         database="$(get_first_connection_value 'Database' 'Initial Catalog' || true)"
@@ -541,7 +557,7 @@ jobs:
 
                         query="select \`MigrationId\` from \`__EFMigrationsHistory\` order by \`MigrationId\` desc limit 1;"
 
-                        mysql_args=(--batch --skip-column-names --host="$host" --database="$database" --execute="$query")
+                        mysql_args=(--batch --skip-column-names --host="$host" --database="$database")
                         if [ -n "$port" ]; then
                           mysql_args+=(--port="$port")
                         fi
@@ -552,7 +568,11 @@ jobs:
                           mysql_args+=(--password="$password")
                         fi
 
-                        mysql "${mysql_args[@]}"
+                        # The history table does not exist before the first deployment
+                        history_table="$(mysql "${mysql_args[@]}" --execute="select table_name from information_schema.tables where table_schema = database() and table_name = '__EFMigrationsHistory';")"
+                        if [ -n "$history_table" ]; then
+                          mysql "${mysql_args[@]}" --execute="$query"
+                        fi
                       }
 
                       OUTPUT_FILE="$(Agent.TempDirectory)/efbundle-current-migration.txt"

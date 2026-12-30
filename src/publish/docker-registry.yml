@@ -19,7 +19,7 @@
 #   - Supports multiple image artifacts in a single job
 #
 # Parameters:
-#   - images (list of { artifactName, imageName })
+#   - images (list of { artifactName, imageName, sourceImage? })
 #   - registry
 #   - registryServiceConnection
 #   - semver (required)
@@ -55,6 +55,8 @@ parameters:
   # Each entry defines:
   #   - artifactName: pipeline artifact name from the build job (e.g. 'docker_api')
   #   - imageName: target image name in the registry (e.g. 'my-api')
+  #   - sourceImage: optional image name inside the artifact, with or without tag (default: imageName).
+  #     Needed when the artifact contains several images and the built name differs from imageName.
   - name: images
     displayName: 'List of Docker images to publish'
     type: object
@@ -232,32 +234,46 @@ jobs:
                     echo "=============================================================================="
 
                     # Load all tar files from the artifact directory
-                    LOADED_IMAGES=""
+                    LOADED_IMAGES=()
                     for tarfile in "$ARTIFACT_DIR"/*.tar; do
                       if [ -f "$tarfile" ]; then
                         echo "Loading: $tarfile"
                         LOAD_OUTPUT=$(docker load -i "$tarfile")
                         echo "$LOAD_OUTPUT"
 
-                        # Extract the loaded image reference
-                        LOADED_REF=$(echo "$LOAD_OUTPUT" | grep -oP '(?<=Loaded image: ).*' | head -n 1)
-                        if [ -z "$LOADED_REF" ]; then
-                          LOADED_REF=$(echo "$LOAD_OUTPUT" | grep -oP '(?<=Loaded image ID: ).*' | head -n 1)
-                        fi
-
-                        if [ -n "$LOADED_REF" ]; then
-                          LOADED_IMAGES="$LOADED_REF"
-                          echo "Loaded image reference: $LOADED_REF"
-                        fi
+                        # Extract the loaded image references (or IDs for untagged images)
+                        while IFS= read -r LOADED_REF; do
+                          LOADED_IMAGES+=("$LOADED_REF")
+                        done < <(printf '%s\n' "$LOAD_OUTPUT" | sed -nE 's/^Loaded image( ID)?: //p')
                       fi
                     done
 
-                    if [ -z "$LOADED_IMAGES" ]; then
+                    if [ "${#LOADED_IMAGES[@]}" -eq 0 ]; then
                       echo "##[error]No Docker images were loaded from artifacts"
                       exit 1
                     fi
 
-                    SOURCE_IMAGE="$LOADED_IMAGES"
+                    # Select the image to publish. An artifact can contain several images,
+                    # so match by full reference or by repository name without the tag.
+                    MATCHES=()
+                    if [ -z "$SOURCE_IMAGE_NAME" ] && [ "${#LOADED_IMAGES[@]}" -eq 1 ]; then
+                      MATCHES=("${LOADED_IMAGES[0]}")
+                    else
+                      WANTED_IMAGE="${SOURCE_IMAGE_NAME:-$IMAGE_NAME}"
+                      for LOADED_REF in "${LOADED_IMAGES[@]}"; do
+                        if [ "$LOADED_REF" = "$WANTED_IMAGE" ] || [ "${LOADED_REF%:*}" = "$WANTED_IMAGE" ]; then
+                          MATCHES+=("$LOADED_REF")
+                        fi
+                      done
+                    fi
+
+                    if [ "${#MATCHES[@]}" -ne 1 ]; then
+                      echo "##[error]Expected one image matching '$WANTED_IMAGE' in artifact '$ARTIFACT_NAME', found ${#MATCHES[@]}. Set sourceImage to one of the loaded images."
+                      printf '  %s\n' "${LOADED_IMAGES[@]}"
+                      exit 1
+                    fi
+
+                    SOURCE_IMAGE="${MATCHES[0]}"
                     echo "Source image: $SOURCE_IMAGE"
 
                     # Build tag list
@@ -323,6 +339,7 @@ jobs:
                   env:
                     ARTIFACT_NAME: ${{ image.artifactName }}
                     IMAGE_NAME: ${{ image.imageName }}
+                    SOURCE_IMAGE_NAME: ${{ coalesce(image.sourceImage, '') }}
                     DOCKER_REGISTRY: ${{ parameters.registry }}
                     DEFAULT_BRANCH: ${{ parameters.defaultBranch }}
                     SEMVER_CORE: $(semverCore)

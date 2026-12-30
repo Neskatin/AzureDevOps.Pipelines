@@ -235,6 +235,7 @@ jobs:
 
                   PUSH_CMD="dotnet nuget push \"$package\" --source \"$FEED_URL\" --api-key az"
 
+                  # --skip-duplicate only ignores 409 Conflict; every other error fails the job
                   if [ "$SKIP_DUPLICATE" = "True" ]; then
                     PUSH_CMD="$PUSH_CMD --skip-duplicate"
                   fi
@@ -243,12 +244,8 @@ jobs:
                     echo "Successfully published: $PACKAGE_NAME"
                   else
                     EXIT_CODE=$?
-                    if [ "$SKIP_DUPLICATE" = "True" ]; then
-                      echo "##[warning]Package may already exist (skipped): $PACKAGE_NAME"
-                    else
-                      echo "##[error]Failed to publish: $PACKAGE_NAME"
-                      exit $EXIT_CODE
-                    fi
+                    echo "##[error]Failed to publish: $PACKAGE_NAME"
+                    exit $EXIT_CODE
                   fi
                 done
 
@@ -285,6 +282,7 @@ jobs:
 
                   PUSH_CMD="dotnet nuget push \"$package\" --source \"$FEED_URL\" --api-key az"
 
+                  # --skip-duplicate only ignores 409 Conflict; every other error fails the job
                   if [ "$SKIP_DUPLICATE" = "True" ]; then
                     PUSH_CMD="$PUSH_CMD --skip-duplicate"
                   fi
@@ -293,12 +291,8 @@ jobs:
                     echo "Successfully published symbols: $PACKAGE_NAME"
                   else
                     EXIT_CODE=$?
-                    if [ "$SKIP_DUPLICATE" = "True" ]; then
-                      echo "##[warning]Symbol package may already exist (skipped): $PACKAGE_NAME"
-                    else
-                      echo "##[error]Failed to publish symbols: $PACKAGE_NAME"
-                      exit $EXIT_CODE
-                    fi
+                    echo "##[error]Failed to publish symbols: $PACKAGE_NAME"
+                    exit $EXIT_CODE
                   fi
                 done
 
