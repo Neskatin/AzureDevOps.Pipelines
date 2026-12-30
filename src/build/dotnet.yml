@@ -11,6 +11,7 @@
 #   - Self Hosted Agents
 #
 # Features:
+#   - Installs additional .NET SDKs for multi-target projects
 #   - Restores NuGet packages from Azure DevOps Artifacts
 #   - Runs linting and license validation
 #   - Runs unit tests and publishes TRX results
@@ -22,6 +23,7 @@
 #
 # Parameters:
 #   - rootDirectory
+#   - additionalDotnetVersions
 #   - artifactsFeed
 #   - lint
 #   - test
@@ -40,6 +42,7 @@
 #     - template: build-dotnet.yml
 #       parameters:
 #         rootDirectory: '.'
+#         additionalDotnetVersions: ['8.x', '9.x']
 #         artifactsFeed: 'MyProject/MyFeed'
 #         lint: true
 #         test: true
@@ -89,6 +92,15 @@ parameters:
     displayName: 'Root directory of the .NET project'
     type: string
     default: '.'
+
+  # .NET SDK versions to install next to the SDK from global.json.
+  # Use this for multi-target projects, so tests can run on every target framework.
+  # The SDK from global.json still runs the build.
+  # Example: ['8.x', '9.x']
+  - name: additionalDotnetVersions
+    displayName: 'Additional .NET SDK versions to install'
+    type: object
+    default: []
 
   # Azure Artifacts feed used for NuGet restore.
   # Organization-scoped: 'FeedName'
@@ -372,6 +384,16 @@ jobs:
               SEMVER_SHORTSHA: $(semverShortSha)
 
       # ------------------------------------------------------------
+      # Setup Additional .NET SDKs (For Multi-Target Projects)
+      # ------------------------------------------------------------
+      - ${{ each sdkVersion in parameters.additionalDotnetVersions }}:
+          - task: UseDotNet@2
+            displayName: 'Setup additional .NET SDK: ${{ sdkVersion }}'
+            inputs:
+              packageType: 'sdk'
+              version: ${{ sdkVersion }}
+
+      # ------------------------------------------------------------
       # Setup .NET SDK (Using global.json)
       # ------------------------------------------------------------
       - task: UseDotNet@2
@@ -652,7 +674,7 @@ jobs:
                 -c Release \
                 --no-build \
                 --collect:"XPlat Code Coverage" \
-                --logger "trx;LogFileName=test-results.trx" \
+                --logger "trx;LogFilePrefix=test-results" \
                 --results-directory ./TestResults/Coverage \
                 -- \
                 DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=opencover \

@@ -187,25 +187,36 @@ publishTargets:
 
 You can omit `version` when `publishArtifacts: false`. The template keeps project versions, and uses `$(Build.BuildId)` for zip, EF bundle, and Docker image names when no version is supplied.
 
+Use `additionalDotnetVersions` to build, test, and pack multi-target libraries. The SDK from `global.json` still runs the build, so it must support the highest target framework. The additional SDKs provide the runtimes that tests need for the other target frameworks:
+
+```yaml
+# <TargetFrameworks>net8.0;net9.0;net10.0</TargetFrameworks>, global.json pins a .NET 10 SDK
+additionalDotnetVersions: ['8.x', '9.x']
+publishTargets:
+  - projects: 'src/MyLib/*.csproj'
+    mode: nuget
+```
+
 Use `preBuildArtifacts` when a build needs files produced by an earlier job or stage. Each item downloads a pipeline artifact and copies selected files before version stamping, restore, test, build, or publish steps run.
 
 Key parameters:
 
-| Parameter           | Default                            | Description                                                                                                                                                        |
-|---------------------|------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `rootDirectory`     | `.`                                | Directory containing the .NET solution or projects.                                                                                                                |
-| `artifactsFeed`     | current project/repository         | Optional override: `FeedName` for organization scope or `ProjectName/FeedName` for project scope.                                                                  |
-| `lint`              | `true`                             | Run formatting and license validation.                                                                                                                             |
-| `test`              | `true`                             | Run unit tests and publish test results.                                                                                                                           |
-| `testRunner`        | `vstest`                           | Test platform: `vstest` or `mtp`.                                                                                                                                  |
-| `nugetLockFile`     | `false`                            | Restore with `--locked-mode`.                                                                                                                                      |
-| `nugetAudit`        | enabled, direct, non-failing, high | NuGet vulnerability audit settings.                                                                                                                                |
-| `preBuildArtifacts` | `[]`                               | Pipeline artifacts to download and copy before build steps. Supports `artifactName`, `sourcePath`, `targetPath`, `contents`, `cleanTargetFolder`, and `overWrite`. |
-| `publishTargets`    | `[]`                               | List of project globs and publish modes. Empty skips packaging and artifact uploads, suitable for nightly audits.                                                   |
-| `publishArtifacts`  | `true`                             | Upload created artifacts as pipeline artifacts.                                                                                                                    |
-| `version`           | empty object                       | Required when `publishTargets` is not empty and `publishArtifacts` is `true`; includes `assembly` for .NET.                                                         |
-| `dependsOn`         | `[]`                               | Jobs this build job depends on.                                                                                                                                    |
-| `jobNameSuffix`     | `''`                               | Optional suffix for the job name and artifacts.                                                                                                                    |
+| Parameter                  | Default                            | Description                                                                                                                                                        |
+|----------------------------|------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `rootDirectory`            | `.`                                | Directory containing the .NET solution or projects.                                                                                                                |
+| `additionalDotnetVersions` | `[]`                               | More .NET SDK versions to install next to the one from `global.json`, for example `['8.x', '9.x']`.                                                                |
+| `artifactsFeed`            | current project/repository         | Optional override: `FeedName` for organization scope or `ProjectName/FeedName` for project scope.                                                                  |
+| `lint`                     | `true`                             | Run formatting and license validation.                                                                                                                             |
+| `test`                     | `true`                             | Run unit tests and publish test results.                                                                                                                           |
+| `testRunner`               | `vstest`                           | Test platform: `vstest` or `mtp`.                                                                                                                                  |
+| `nugetLockFile`            | `false`                            | Restore with `--locked-mode`.                                                                                                                                      |
+| `nugetAudit`               | enabled, direct, non-failing, high | NuGet vulnerability audit settings.                                                                                                                                |
+| `preBuildArtifacts`        | `[]`                               | Pipeline artifacts to download and copy before build steps. Supports `artifactName`, `sourcePath`, `targetPath`, `contents`, `cleanTargetFolder`, and `overWrite`. |
+| `publishTargets`           | `[]`                               | List of project globs and publish modes. Empty skips packaging and artifact uploads, suitable for nightly audits.                                                   |
+| `publishArtifacts`         | `true`                             | Upload created artifacts as pipeline artifacts.                                                                                                                    |
+| `version`                  | empty object                       | Required when `publishTargets` is not empty and `publishArtifacts` is `true`; includes `assembly` for .NET.                                                         |
+| `dependsOn`                | `[]`                               | Jobs this build job depends on.                                                                                                                                    |
+| `jobNameSuffix`            | `''`                               | Optional suffix for the job name and artifacts.                                                                                                                    |
 
 ### `src/build/javascript.yml`
 
