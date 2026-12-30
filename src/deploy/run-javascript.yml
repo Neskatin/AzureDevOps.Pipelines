@@ -1,0 +1,313 @@
+# ============================================================
+# Pipeline: run-javascript.yml
+#
+# Purpose:
+#   Downloads a published JavaScript/script artifact from a previous
+#   build job and runs one or more JavaScript-based deployment,
+#   smoke-test, or verification commands from that artifact.
+#   No repository checkout is performed.
+#
+# Supports:
+#   - Microsoft Hosted Agents
+#   - Self Hosted Agents
+#
+# Features:
+#   - Downloads a pipeline artifact from a prior pipeline stage
+#   - Sets up Node.js with a configurable version
+#   - Supports command runners from npm, pnpm, yarn, and bun
+#   - Runs arbitrary commands such as npx, pnpm dlx, yarn dlx, or bunx
+#   - Does not install project dependencies automatically
+#
+# Parameters:
+#   - artifactName
+#   - rootDirectory
+#   - nodeVersion
+#   - packageManager (pnpm | npm | yarn | bun)
+#   - commands
+#   - dependsOn
+#   - environment
+#   - jobNameSuffix
+#
+# Usage:
+#   jobs:
+#     - template: run-javascript.yml
+#       parameters:
+#         artifactName: 'load-tests'
+#         rootDirectory: '.'
+#         nodeVersion: '20.x'
+#         packageManager: 'npm'
+#         commands:
+#           - 'npx k6 run smoke.js --env BASE_URL=$(appUrl)'
+#         dependsOn: []
+#         jobNameSuffix: '_smoke'
+# ============================================================
+
+parameters:
+  # Artifact name to download (from a previous build stage/pipeline)
+  - name: artifactName
+    displayName: 'Artifact name containing the JavaScript files or scripts'
+    type: string
+    default: 'javascript'
+
+  # Directory inside the downloaded artifact where commands should run
+  - name: rootDirectory
+    displayName: 'Directory inside the downloaded artifact'
+    type: string
+    default: '.'
+
+  # Node.js version to install for the run job
+  - name: nodeVersion
+    displayName: 'Node.js version'
+    type: string
+    default: '20.x'
+
+  # Package manager command runner to prepare.
+  # Supported values: pnpm, npm, yarn, bun
+  - name: packageManager
+    displayName: 'Package manager command runner'
+    type: string
+    default: 'npm'
+    values:
+      - pnpm
+      - npm
+      - yarn
+      - bun
+
+  # Commands to run from the downloaded artifact rootDirectory.
+  # Examples:
+  #   - 'node smoke-test.mjs'
+  #   - 'npx k6 run smoke.js --env BASE_URL=$(appUrl)'
+  #   - 'pnpm dlx k6 run smoke.js --env BASE_URL=$(appUrl)'
+  #   - 'yarn dlx k6 run smoke.js --env BASE_URL=$(appUrl)'
+  #   - 'bunx k6 run smoke.js --env BASE_URL=$(appUrl)'
+  - name: commands
+    displayName: 'Commands to run'
+    type: object
+    default: []
+
+  # Jobs this job depends on (pass [] for no dependencies)
+  - name: dependsOn
+    displayName: 'Jobs this job depends on'
+    type: object
+    default: []
+
+  # Optional Azure DevOps environment.
+  # Leave empty to run as a normal job. Set to a string environment name,
+  # environment.resourceName, or the full Azure DevOps environment object.
+  - name: environment
+    displayName: 'Azure DevOps environment'
+    type: object
+    default: ''
+
+  # Optional suffix to append to the job name (e.g. '_smoke' -> job_run_javascript_smoke)
+  - name: jobNameSuffix
+    displayName: 'Suffix appended to the job name'
+    type: string
+    default: ''
+
+jobs:
+  - deployment: job_run_javascript${{ parameters.jobNameSuffix }}
+    displayName: 'JS: Run Command'
+    dependsOn: ${{ parameters.dependsOn }}
+    ${{ if ne(parameters.environment, '') }}:
+      environment: ${{ parameters.environment }}
+    workspace:
+      clean: all
+
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            # ------------------------------------------------------------
+            # Skip Automatic Artifact Download
+            # ------------------------------------------------------------
+            - download: none
+
+            # ------------------------------------------------------------
+            # Skip Source Checkout (not needed for running artifact scripts)
+            # ------------------------------------------------------------
+            - checkout: none
+
+            # ------------------------------------------------------------
+            # Download Script Artifact
+            # ------------------------------------------------------------
+            - task: DownloadPipelineArtifact@2
+              displayName: 'Download artifact: ${{ parameters.artifactName }}'
+              inputs:
+                artifactName: ${{ parameters.artifactName }}
+                targetPath: '$(Pipeline.Workspace)/artifact'
+
+            # ------------------------------------------------------------
+            # List Downloaded Artifact Contents
+            # ------------------------------------------------------------
+            - bash: |
+                set -euo pipefail
+
+                echo "=============================================================================="
+                echo "Downloaded Artifact Contents"
+                echo "=============================================================================="
+                ls -lhR "$(Pipeline.Workspace)/artifact"
+                echo "=============================================================================="
+              displayName: 'List downloaded artifact contents'
+
+            # ------------------------------------------------------------
+            # Validate Parameters and Artifact Working Directory
+            # ------------------------------------------------------------
+            - bash: |
+                set -euo pipefail
+
+                error=0
+                ARTIFACT_DIR="$(Pipeline.Workspace)/artifact"
+                RUN_DIR="$ARTIFACT_DIR/$ROOT_DIR"
+
+                case "$ROOT_DIR" in
+                  /*)
+                    echo "##[error]rootDirectory must be relative to the downloaded artifact: $ROOT_DIR"
+                    error=1
+                    ;;
+                esac
+
+                if [ "$COMMAND_COUNT" -eq 0 ]; then
+                  echo "##[error]At least one command is required."
+                  error=1
+                fi
+
+                if [ ! -d "$RUN_DIR" ]; then
+                  echo "##[error]Artifact working directory does not exist: $RUN_DIR"
+                  error=1
+                fi
+
+                if [ "$error" -ne 0 ]; then
+                  exit 1
+                fi
+
+                echo "Artifact name:        $ARTIFACT_NAME"
+                echo "Artifact directory:   $ARTIFACT_DIR"
+                echo "Run directory:        $RUN_DIR"
+                echo "Node.js version:      $NODE_VERSION"
+                echo "Package manager:      $PACKAGE_MANAGER"
+                echo "Command count:        $COMMAND_COUNT"
+
+                echo "##vso[task.setvariable variable=runWorkingDirectory]$RUN_DIR"
+              displayName: 'Validate parameters'
+              env:
+                ARTIFACT_NAME: ${{ parameters.artifactName }}
+                ROOT_DIR: ${{ parameters.rootDirectory }}
+                NODE_VERSION: ${{ parameters.nodeVersion }}
+                PACKAGE_MANAGER: ${{ parameters.packageManager }}
+                COMMAND_COUNT: ${{ length(parameters.commands) }}
+
+            # ------------------------------------------------------------
+            # Setup Node.js
+            # ------------------------------------------------------------
+            - task: UseNode@1
+              displayName: 'Setup Node.js'
+              inputs:
+                version: ${{ parameters.nodeVersion }}
+
+            # ------------------------------------------------------------
+            # Setup Package Manager Command Runner
+            # Prepares the selected command runner only. Project
+            # dependencies are not installed by this template.
+            # ------------------------------------------------------------
+            - template: ../steps/setup-corepack.yml
+              parameters:
+                packageManager: ${{ parameters.packageManager }}
+
+            - bash: |
+                set -euo pipefail
+
+                case "$PKG_MANAGER" in
+                  pnpm)
+                    pnpm --version
+                    ;;
+                  npm)
+                    echo "npm and npx are bundled with Node.js - verifying installation"
+                    npm --version
+                    npx --version
+                    ;;
+                  yarn)
+                    yarn --version
+                    ;;
+                  bun)
+                    curl -fsSL https://bun.sh/install | bash
+                    export BUN_INSTALL="$HOME/.bun"
+                    export PATH="$BUN_INSTALL/bin:$PATH"
+
+                    echo "##vso[task.prependpath]$BUN_INSTALL/bin"
+
+                    bun --version
+                    bunx --version
+                    ;;
+                  *)
+                    echo "##[error]Unsupported package manager: $PKG_MANAGER"
+                    exit 1
+                    ;;
+                esac
+              displayName: 'Setup package manager command runner'
+              env:
+                PKG_MANAGER: ${{ parameters.packageManager }}
+
+            # ------------------------------------------------------------
+            # Publish Resolved Node.js and Package Manager Versions
+            # as Output Variables
+            # ------------------------------------------------------------
+            - bash: |
+                set -euo pipefail
+
+                NODE_VERSION=$(node --version)
+
+                case "$PKG_MANAGER" in
+                  pnpm)
+                    PM_VERSION=$(pnpm --version)
+                    ;;
+                  npm)
+                    PM_VERSION=$(npm --version)
+                    ;;
+                  yarn)
+                    PM_VERSION=$(yarn --version)
+                    ;;
+                  bun)
+                    PM_VERSION=$(bun --version)
+                    ;;
+                  *)
+                    echo "##[error]Unsupported package manager: $PKG_MANAGER"
+                    exit 1
+                    ;;
+                esac
+
+                echo "Resolved Node.js version:         $NODE_VERSION"
+                echo "Resolved $PKG_MANAGER version:    $PM_VERSION"
+
+                echo "##vso[task.setvariable variable=nodeVersion;isOutput=true]$NODE_VERSION"
+                echo "##vso[task.setvariable variable=packageManagerVersion;isOutput=true]$PM_VERSION"
+                echo "##vso[task.setvariable variable=packageManagerName;isOutput=true]$PKG_MANAGER"
+              name: nodeInfo
+              displayName: 'Publish Node.js and package manager versions as output variables'
+              workingDirectory: $(runWorkingDirectory)
+              env:
+                PKG_MANAGER: ${{ parameters.packageManager }}
+
+            # ------------------------------------------------------------
+            # Run JavaScript Commands
+            # ------------------------------------------------------------
+            - ${{ each command in parameters.commands }}:
+                - bash: |
+                    set -euo pipefail
+
+                    echo "=============================================================================="
+                    echo "Running JavaScript command"
+                    echo "=============================================================================="
+                    echo "$RUN_COMMAND"
+                    echo "=============================================================================="
+
+                    bash -euo pipefail -c "$RUN_COMMAND"
+
+                    echo ""
+                    echo "=============================================================================="
+                    echo "Command completed successfully"
+                    echo "=============================================================================="
+                  displayName: 'Run JavaScript command'
+                  workingDirectory: $(runWorkingDirectory)
+                  env:
+                    RUN_COMMAND: ${{ command }}

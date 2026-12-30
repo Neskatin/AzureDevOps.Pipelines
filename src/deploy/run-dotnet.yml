@@ -1,0 +1,181 @@
+# ============================================================
+# Pipeline: run-dotnet-command.yml
+#
+# Purpose:
+#   Downloads a published .NET console app artifact from a
+#   previous build job and runs it with configurable arguments.
+#   No repository checkout is performed.
+#
+# Supports:
+#   - Microsoft Hosted Agents
+#   - Self Hosted Agents
+#
+# Features:
+#   - Downloads the standard build artifact from a prior pipeline stage
+#   - Validates the console app DLL exists before running
+#   - Runs a .NET console app with configurable arguments
+#
+# Parameters:
+#   - artifactName
+#   - projectName
+#   - arguments
+#   - dotnetVersion
+#   - dependsOn
+#   - environment
+#   - jobNameSuffix
+#
+# Usage:
+#   jobs:
+#     - template: run-dotnet-command.yml
+#       parameters:
+#         artifactName: 'dotnet'
+#         projectName: 'MyConsoleApp'
+#         arguments: '--migrate --seed'
+#         dotnetVersion: '8.x'
+#         dependsOn: ['job_build_dotnet']
+#         jobNameSuffix: '_migrate'
+# ============================================================
+
+parameters:
+  # Artifact name to download (from a previous build stage/pipeline)
+  - name: artifactName
+    displayName: 'Artifact name containing the published console app'
+    type: string
+    default: 'dotnet'
+
+  # Name of the project folder inside the artifact (matches the project directory name)
+  - name: projectName
+    displayName: 'Name of the console app project'
+    type: string
+
+  # Arguments to pass to the console app
+  - name: arguments
+    displayName: 'Arguments for the console app'
+    type: string
+    default: ''
+
+  # .NET SDK version to install (used because this job has no repo checkout)
+  - name: dotnetVersion
+    displayName: '.NET SDK version'
+    type: string
+    default: '8.x'
+
+  # Jobs this job depends on (pass [] for no dependencies)
+  - name: dependsOn
+    displayName: 'Jobs this job depends on'
+    type: object
+    default: []
+
+  # Optional Azure DevOps environment.
+  # Leave empty to run as a normal job. Set to a string environment name,
+  # environment.resourceName, or the full Azure DevOps environment object.
+  - name: environment
+    displayName: 'Azure DevOps environment'
+    type: object
+    default: ''
+
+  # Optional suffix to append to the job name (e.g. '_migrate' → job_run_dotnet_command_migrate)
+  - name: jobNameSuffix
+    displayName: 'Suffix appended to the job name'
+    type: string
+    default: ''
+
+jobs:
+  - deployment: job_run_dotnet_command${{ parameters.jobNameSuffix }}
+    displayName: 'DotNet: Run Command'
+    dependsOn: ${{ parameters.dependsOn }}
+    ${{ if ne(parameters.environment, '') }}:
+      environment: ${{ parameters.environment }}
+    workspace:
+      clean: all
+
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            # ------------------------------------------------------------
+            # Skip Automatic Artifact Download
+            # ------------------------------------------------------------
+            - download: none
+
+            # ------------------------------------------------------------
+            # Skip Source Checkout (not needed for running a command)
+            # ------------------------------------------------------------
+            - checkout: none
+
+            # ------------------------------------------------------------
+            # Download Build Artifact
+            # ------------------------------------------------------------
+            - task: DownloadPipelineArtifact@2
+              displayName: 'Download artifact: ${{ parameters.artifactName }}'
+              inputs:
+                artifactName: ${{ parameters.artifactName }}
+                targetPath: '$(Pipeline.Workspace)/artifact'
+
+            # ------------------------------------------------------------
+            # List Downloaded Artifact Contents
+            # ------------------------------------------------------------
+            - bash: |
+                set -e
+
+                echo "=============================================================================="
+                echo "Downloaded Artifact Contents"
+                echo "=============================================================================="
+                ls -lhR "$(Pipeline.Workspace)/artifact"
+                echo "=============================================================================="
+              displayName: 'List downloaded artifact contents'
+
+            # ------------------------------------------------------------
+            # Validate Console App DLL Exists
+            # ------------------------------------------------------------
+            - bash: |
+                set -e
+
+                DLL_PATH="$(Pipeline.Workspace)/artifact/${PROJECT_NAME}/${PROJECT_NAME}.dll"
+
+                if [ ! -f "$DLL_PATH" ]; then
+                  echo "##[error]Console app DLL not found at: $DLL_PATH"
+                  exit 1
+                fi
+
+                echo "Found console app DLL: $DLL_PATH"
+              displayName: 'Validate console app exists'
+              env:
+                PROJECT_NAME: ${{ parameters.projectName }}
+
+            # ------------------------------------------------------------
+            # Setup .NET SDK
+            # ------------------------------------------------------------
+            - task: UseDotNet@2
+              displayName: 'Setup .NET SDK'
+              inputs:
+                packageType: 'sdk'
+                version: ${{ parameters.dotnetVersion }}
+
+            # ------------------------------------------------------------
+            # Run Console App Command
+            # ------------------------------------------------------------
+            - bash: |
+                set -e
+
+                DLL_PATH="$(Pipeline.Workspace)/artifact/${PROJECT_NAME}/${PROJECT_NAME}.dll"
+
+                echo "=============================================================================="
+                echo "Running Console App"
+                echo "=============================================================================="
+                echo "Project:   ${PROJECT_NAME}"
+                echo "DLL:       ${DLL_PATH}"
+                echo "Arguments: ${ARGUMENTS}"
+                echo "=============================================================================="
+
+                # shellcheck disable=SC2086 # split into separate arguments on purpose
+                dotnet "$DLL_PATH" $ARGUMENTS
+
+                echo ""
+                echo "=============================================================================="
+                echo "Command completed successfully"
+                echo "=============================================================================="
+              displayName: 'Run: ${{ parameters.projectName }}'
+              env:
+                PROJECT_NAME: ${{ parameters.projectName }}
+                ARGUMENTS: ${{ parameters.arguments }}

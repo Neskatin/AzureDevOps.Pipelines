@@ -1,13 +1,11 @@
 # =============================================================================
-# Makefile for Blueprint.Common
+# Makefile for AzureDevOps.Pipelines
 #
 # Shortcuts for the common development commands. Run `make` or `make help`
 # to list all targets.
 #
-# Replace each $(TODO) with the command for your stack. CI runs `make check`.
+# CI runs `make check`.
 # =============================================================================
-
-TODO = @echo "make $@: not configured yet, add the command to the Makefile"
 
 .DEFAULT_GOAL := help
 
@@ -17,28 +15,16 @@ help: ## Show this help
 		/^[a-zA-Z_-]+:.*##/ { printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 
 .PHONY: restore
-restore: ## Install dependencies
-	$(TODO)
-
-.PHONY: build
-build: ## Build the project
-	$(TODO)
-
-.PHONY: test
-test: ## Run all tests
-	$(TODO)
+restore: ## Install the lint tools
+	pnpm install --frozen-lockfile
 
 .PHONY: format
-format: ## Apply code formatting
-	$(TODO)
+format: ## Format the templates
+	pnpm run format
 
 .PHONY: lint
-lint: ## Check code style without changing files
-	$(TODO)
-
-.PHONY: clean
-clean: ## Remove build output
-	$(TODO)
+lint: ## Check formatting, Azure Pipelines schema, parameters, and Bash scripts
+	pnpm run lint
 
 .PHONY: version
 version: ## Show the GitVersion-calculated version (needs the .NET SDK)
@@ -46,4 +32,4 @@ version: ## Show the GitVersion-calculated version (needs the .NET SDK)
 	dotnet tool run dotnet-gitversion -- --show-variable SemVer
 
 .PHONY: check
-check: restore lint build test ## Run all pre-PR checks (restore, lint, build, test)
+check: restore lint ## Run all pre-PR checks (restore, lint)

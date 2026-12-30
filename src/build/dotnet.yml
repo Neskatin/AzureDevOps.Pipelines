@@ -1,0 +1,1089 @@
+# ============================================================
+# Pipeline: build-dotnet.yml
+#
+# Purpose:
+#   Builds, lints, tests, and publishes .NET projects.
+#   Supports both traditional .sln and new .slnx solution
+#   file formats.
+#
+# Supports:
+#   - Microsoft Hosted Agents
+#   - Self Hosted Agents
+#
+# Features:
+#   - Installs additional .NET SDKs for multi-target projects
+#   - Restores NuGet packages from Azure DevOps Artifacts
+#   - Runs linting and license validation
+#   - Runs unit tests and publishes TRX results
+#   - Downloads and copies optional pre-build artifacts
+#   - Publishes build artifacts (standard, zip, docker, nuget, efbundle)
+#   - Supports multiple publish targets per run
+#   - NuGet vulnerability audit during restore
+#   - Stamps compiled assemblies with GitVersion values when semver is supplied
+#
+# Parameters:
+#   - rootDirectory
+#   - additionalDotnetVersions
+#   - artifactsFeed
+#   - lint
+#   - test
+#   - testRunner (vstest, mtp)
+#   - nugetLockFile
+#   - nugetAudit (enabled, mode, failBuild, level)
+#   - preBuildArtifacts (list of { artifactName, sourcePath?, targetPath?, contents?, cleanTargetFolder?, overWrite? })
+#   - publishTargets (list of { projects, mode, includeSymbols?, startupProject?, context?, framework?, runtime?, selfContained?, noBuild?, outputName? })
+#   - publishArtifacts
+#   - version (required when publishing artifacts from publishTargets)
+#   - dependsOn
+#   - jobNameSuffix
+#
+# Usage:
+#   jobs:
+#     - template: build-dotnet.yml
+#       parameters:
+#         rootDirectory: '.'
+#         additionalDotnetVersions: ['8.x', '9.x']
+#         artifactsFeed: 'MyProject/MyFeed'
+#         lint: true
+#         test: true
+#         testRunner: vstest
+#         nugetLockFile: true
+#         nugetAudit:
+#           enabled: true
+#           mode: direct
+#           failBuild: false
+#           level: high
+#         preBuildArtifacts:
+#           - artifactName: 'shared-config'
+#             sourcePath: 'appsettings'
+#             targetPath: 'src/MyApi'
+#             contents: '**/*.json'
+#         publishTargets:
+#           - projects: 'src/MyApi/*.csproj'
+#             mode: standard
+#           - projects: 'src/MyApi/*.csproj'
+#             mode: zip
+#           - projects: 'src/MyLib/*.csproj'
+#             mode: nuget
+#             includeSymbols: true
+#           - projects: 'src/MyWorker/*.csproj'
+#             mode: docker
+#           - projects: 'src/MyApi/*.csproj'
+#             mode: efbundle
+#             startupProject: 'src/MyApi/MyApi.csproj'
+#             context: 'AppDbContext'
+#             runtime: 'linux-x64'
+#             selfContained: true
+#         publishArtifacts: true
+#         version:
+#           core: '1.0.0'
+#           semver: '1.0.0-beta.1'
+#           fullSemver: '1.0.0-beta.1+42'
+#           sha: 'abc123def456'
+#           shortSha: 'abc123d'
+#           assembly: '1.0.0.0'
+#         dependsOn: []
+#         jobNameSuffix: '_service_a'
+# ============================================================
+
+parameters:
+  # Directory containing the .NET project/solution
+  - name: rootDirectory
+    displayName: 'Root directory of the .NET project'
+    type: string
+    default: '.'
+
+  # .NET SDK versions to install next to the SDK from global.json.
+  # Use this for multi-target projects, so tests can run on every target framework.
+  # The SDK from global.json still runs the build.
+  # Example: ['8.x', '9.x']
+  - name: additionalDotnetVersions
+    displayName: 'Additional .NET SDK versions to install'
+    type: object
+    default: []
+
+  # Azure Artifacts feed used for NuGet restore.
+  # Organization-scoped: 'FeedName'
+  # Project-scoped: 'ProjectName/FeedName'
+  - name: artifactsFeed
+    displayName: 'Azure Artifacts feed'
+    type: string
+    default: '$(System.TeamProject)/$(Build.Repository.Name)'
+
+  # Enable/disable code linting and license checks
+  - name: lint
+    displayName: 'Run linting and license validation'
+    type: boolean
+    default: true
+
+  # Enable/disable unit tests execution
+  - name: test
+    displayName: 'Run unit tests'
+    type: boolean
+    default: true
+
+  # Select the test platform used by dotnet test.
+  #   - vstest: classic VSTest-based execution with coverlet.collector
+  #   - mtp: Microsoft Testing Platform mode for .NET 10 SDK and MTP-enabled test projects
+  - name: testRunner
+    displayName: 'Test runner: vstest or mtp'
+    type: string
+    default: 'vstest'
+    values:
+      - vstest
+      - mtp
+
+  # Enable NuGet lock file validation (packages.lock.json)
+  # When enabled, restore uses --locked-mode to ensure
+  # the lock file is up-to-date and no dependency drift occurs.
+  - name: nugetLockFile
+    displayName: 'Enforce NuGet lock file (--locked-mode)'
+    type: boolean
+    default: false
+
+  # NuGet vulnerability audit settings
+  # Controls whether and how dotnet restore performs security auditing.
+  #   - enabled:   Enable or disable NuGet audit during restore
+  #   - mode:      Audit scope — 'direct' (direct dependencies only) or 'all' (including transitive)
+  #   - failBuild: Treat audit warnings as errors and fail the build
+  #   - level:     Minimum severity to report — 'low', 'moderate', 'high', or 'critical'
+  - name: nugetAudit
+    displayName: 'NuGet audit settings'
+    type: object
+    default:
+      enabled: true
+      mode: direct
+      failBuild: false
+      level: high
+
+  # Optional pipeline artifacts to download and copy before build steps run.
+  # Each entry downloads an artifact to $(Pipeline.Workspace)/prebuild-artifacts/{artifactName}
+  # and copies selected files into the checked-out repository.
+  # Optional per-artifact keys:
+  #   - sourcePath (string) — path inside the downloaded artifact to copy from (default: artifact root)
+  #   - targetPath (string) — destination path (default: rootDirectory)
+  #   - contents (string) — minimatch file pattern passed to CopyFiles@2 (default: '**')
+  #   - cleanTargetFolder (boolean) — clean target before copying (default: false)
+  #   - overWrite (boolean) — overwrite existing files (default: true)
+  # Example:
+  #   - artifactName: 'shared-config'
+  #     sourcePath: 'appsettings'
+  #     targetPath: 'src/MyApi'
+  #     contents: '**/*.json'
+  - name: preBuildArtifacts
+    displayName: 'Artifacts to download and copy before build'
+    type: object
+    default: []
+
+  # List of publish configurations
+  # Each entry defines a project glob pattern and its publish mode.
+  # Supported modes: standard, zip, docker, nuget, efbundle
+  # Optional per-target keys:
+  #   - includeSymbols (boolean, default: true) — only applies to nuget mode
+  #   - startupProject (string) — only applies to efbundle mode
+  #   - context (string) — only applies to efbundle mode
+  #   - framework (string) — only applies to efbundle mode
+  #   - runtime (string) — only applies to efbundle mode, for example linux-x64
+  #   - selfContained (boolean, default: false) — only applies to efbundle mode
+  #   - noBuild (boolean, default: true) — only applies to efbundle mode
+  #   - outputName (string) — only applies to efbundle mode
+  # Example:
+  #   - projects: 'src/MyApi/*.csproj'
+  #     mode: standard
+  #   - projects: 'src/MyApi/*.csproj'
+  #     mode: zip
+  #   - projects: 'src/MyLib/*.csproj'
+  #     mode: nuget
+  #     includeSymbols: false
+  #   - projects: 'src/MyWorker/*.csproj'
+  #     mode: docker
+  #   - projects: 'src/MyApi/*.csproj'
+  #     mode: efbundle
+  #     startupProject: 'src/MyApi/MyApi.csproj'
+  #     context: 'AppDbContext'
+  #     runtime: 'linux-x64'
+  #     selfContained: true
+  # Leave empty for validation or nightly audits without creating publish artifacts.
+  - name: publishTargets
+    displayName: 'List of publish targets (projects + mode + options)'
+    type: object
+    default: []
+
+  # Upload created artifacts as Azure DevOps pipeline artifacts.
+  # Set to false to exercise build/package steps without publishing artifacts.
+  - name: publishArtifacts
+    displayName: 'Publish created artifacts as pipeline artifacts'
+    type: boolean
+    default: true
+
+  # Values emitted by version.yml, independent of its source.
+  # Required when publishTargets is not empty and publishArtifacts is true.
+  # Expected keys: core, semver, fullSemver, sha, shortSha, assembly
+  - name: version
+    displayName: 'Version object'
+    type: object
+    default:
+      core: ''
+      semver: ''
+      fullSemver: ''
+      sha: ''
+      shortSha: ''
+      assembly: ''
+
+  # Jobs this job depends on (pass [] for no dependencies)
+  - name: dependsOn
+    displayName: 'Jobs this job depends on'
+    type: object
+    default: []
+
+  # Optional suffix to append to the job name (e.g. '_service_a' → job_build_dotnet_service_a)
+  - name: jobNameSuffix
+    displayName: 'Suffix appended to the job name'
+    type: string
+    default: ''
+
+jobs:
+  - job: job_build_dotnet${{ parameters.jobNameSuffix }}
+    displayName: 'DotNet: Build'
+    dependsOn: ${{ parameters.dependsOn }}
+    workspace:
+      clean: all
+
+    variables:
+      semverCore: ${{ parameters.version.core }}
+      semverSemver: ${{ parameters.version.semver }}
+      semverFullSemver: ${{ parameters.version.fullSemver }}
+      semverSha: ${{ parameters.version.sha }}
+      semverShortSha: ${{ parameters.version.shortSha }}
+      assemblyVersion: ${{ parameters.version.assembly }}
+
+    steps:
+      # ------------------------------------------------------------
+      # Checkout Repository
+      # ------------------------------------------------------------
+      - checkout: self
+        fetchDepth: 0
+        displayName: 'Checkout repository (full history)'
+
+      # ------------------------------------------------------------
+      # Download and Copy Pre-Build Artifacts
+      # ------------------------------------------------------------
+      - ${{ each artifact in parameters.preBuildArtifacts }}:
+          - task: DownloadPipelineArtifact@2
+            displayName: 'Download pre-build artifact: ${{ artifact.artifactName }}'
+            inputs:
+              artifactName: ${{ artifact.artifactName }}
+              targetPath: '$(Pipeline.Workspace)/prebuild-artifacts/${{ artifact.artifactName }}'
+
+          - task: CopyFiles@2
+            displayName: 'Copy pre-build artifact: ${{ artifact.artifactName }}'
+            inputs:
+              SourceFolder: "$(Pipeline.Workspace)/prebuild-artifacts/${{ artifact.artifactName }}/${{ coalesce(artifact.sourcePath, '.') }}"
+              Contents: "${{ coalesce(artifact.contents, '**') }}"
+              TargetFolder: '${{ coalesce(artifact.targetPath, parameters.rootDirectory) }}'
+              CleanTargetFolder: ${{ coalesce(artifact.cleanTargetFolder, false) }}
+              OverWrite: ${{ coalesce(artifact.overWrite, true) }}
+
+      # ------------------------------------------------------------
+      # Validate Version (Only if Uploading Artifacts)
+      # ------------------------------------------------------------
+      - ${{ if and(gt(length(parameters.publishTargets), 0), eq(parameters.publishArtifacts, true)) }}:
+          - bash: |
+              set -e
+
+              error=0
+
+              if [ -z "$SEMVER_CORE" ]; then
+                echo "ERROR: version.core is not set"
+                error=1
+              else
+                echo "semver.core: $SEMVER_CORE"
+              fi
+
+              if [ -z "$SEMVER_SEMVER" ]; then
+                echo "ERROR: version.semver is not set"
+                error=1
+              else
+                echo "semver.semver: $SEMVER_SEMVER"
+              fi
+
+              if [ -z "$SEMVER_FULLSEMVER" ]; then
+                echo "ERROR: version.fullSemver is not set"
+                error=1
+              else
+                echo "semver.fullSemver: $SEMVER_FULLSEMVER"
+              fi
+
+              if [ -z "$SEMVER_SHA" ]; then
+                echo "ERROR: version.sha is not set"
+                error=1
+              else
+                echo "semver.sha: $SEMVER_SHA"
+              fi
+
+              if [ -z "$SEMVER_SHORTSHA" ]; then
+                echo "ERROR: version.shortSha is not set"
+                error=1
+              else
+                echo "semver.shortSha: $SEMVER_SHORTSHA"
+              fi
+
+              if [ -z "$ASSEMBLY_VERSION" ]; then
+                echo "ERROR: version.assembly is not set"
+                error=1
+              fi
+
+              if [ "$error" -ne 0 ]; then
+                echo "##[error]Version validation failed. All version fields are required when publish targets are defined."
+                exit 1
+              fi
+
+              echo "Version validation passed."
+            displayName: 'Validate version is set'
+            workingDirectory: ${{ parameters.rootDirectory }}
+            env:
+              SEMVER_CORE: $(semverCore)
+              SEMVER_SEMVER: $(semverSemver)
+              SEMVER_FULLSEMVER: $(semverFullSemver)
+              SEMVER_SHA: $(semverSha)
+              SEMVER_SHORTSHA: $(semverShortSha)
+              ASSEMBLY_VERSION: $(assemblyVersion)
+
+      # ------------------------------------------------------------
+      # Update Version in Configuration Files (When Supplied)
+      # ------------------------------------------------------------
+      - ${{ if gt(length(parameters.publishTargets), 0) }}:
+          - bash: |
+              set -e
+
+              if [ -z "$SEMVER_CORE" ]; then
+                echo "No version supplied; keeping appsettings.json unchanged."
+                exit 0
+              fi
+
+              find . -name "appsettings.json" -type f \
+                -not -path "*/bin/*" \
+                -not -path "*/obj/*" \
+                -not -path "*/node_modules/*" | while read -r file; do
+                echo "Updating version in: $file"
+                jq --arg core "$SEMVER_CORE" \
+                   --arg semver "$SEMVER_SEMVER" \
+                   --arg fullsemver "$SEMVER_FULLSEMVER" \
+                   --arg sha "$SEMVER_SHA" \
+                   --arg shortsha "$SEMVER_SHORTSHA" \
+                   '. + {Version: {Core: $core, SemVer: $semver, FullSemVer: $fullsemver, Sha: $sha, ShortSha: $shortsha}}' \
+                   "$file" > "$file.tmp" && mv "$file.tmp" "$file"
+              done
+            displayName: 'Update version in appsettings.json'
+            workingDirectory: ${{ parameters.rootDirectory }}
+            env:
+              SEMVER_CORE: $(semverCore)
+              SEMVER_SEMVER: $(semverSemver)
+              SEMVER_FULLSEMVER: $(semverFullSemver)
+              SEMVER_SHA: $(semverSha)
+              SEMVER_SHORTSHA: $(semverShortSha)
+
+      # ------------------------------------------------------------
+      # Setup Additional .NET SDKs (For Multi-Target Projects)
+      # ------------------------------------------------------------
+      - ${{ each sdkVersion in parameters.additionalDotnetVersions }}:
+          - task: UseDotNet@2
+            displayName: 'Setup additional .NET SDK: ${{ sdkVersion }}'
+            inputs:
+              packageType: 'sdk'
+              version: ${{ sdkVersion }}
+
+      # ------------------------------------------------------------
+      # Setup .NET SDK (Using global.json)
+      # ------------------------------------------------------------
+      - task: UseDotNet@2
+        displayName: 'Setup .NET SDK from global.json'
+        inputs:
+          useGlobalJson: true
+          workingDirectory: ${{ parameters.rootDirectory }}
+
+      # ------------------------------------------------------------
+      # Publish Resolved .NET SDK Version as Output Variable
+      # ------------------------------------------------------------
+      - bash: |
+          set -e
+
+          DOTNET_VERSION=$(dotnet --version)
+          echo "Resolved .NET SDK version: $DOTNET_VERSION"
+          echo "##vso[task.setvariable variable=dotnetVersion;isOutput=true]$DOTNET_VERSION"
+        name: dotnetInfo
+        displayName: 'Publish .NET SDK version as output variable'
+        workingDirectory: ${{ parameters.rootDirectory }}
+
+      # ------------------------------------------------------------
+      # Find Solution File (.sln or .slnx)
+      # ------------------------------------------------------------
+      - bash: |
+          set -e
+
+          SOLUTION_FILE=$(find . -maxdepth 1 \( -name "*.slnx" -o -name "*.sln" \) -type f | head -n 1)
+
+          if [ -n "$SOLUTION_FILE" ]; then
+            ABSOLUTE_PATH=$(cd "$(dirname "$SOLUTION_FILE")" && pwd)/$(basename "$SOLUTION_FILE")
+            echo "Found solution file: $ABSOLUTE_PATH"
+            echo "##vso[task.setvariable variable=SOLUTION_FILE]$ABSOLUTE_PATH"
+
+            case "$SOLUTION_FILE" in
+              *.slnx)
+                echo "Solution format: SLNX (XML-based)"
+                echo "##vso[task.setvariable variable=SOLUTION_TYPE]slnx"
+                ;;
+              *)
+                echo "Solution format: SLN (traditional)"
+                echo "##vso[task.setvariable variable=SOLUTION_TYPE]sln"
+                ;;
+            esac
+          else
+            echo "##[error]No solution file found (.sln or .slnx)"
+            exit 1
+          fi
+        displayName: 'Locate solution file'
+        workingDirectory: ${{ parameters.rootDirectory }}
+
+      # ------------------------------------------------------------
+      # Use NuGet.config to enforce pipeline feed only on main branches
+      # ------------------------------------------------------------
+      - bash: |
+          set -e
+
+          ARTIFACTS_ORG=$(echo "${COLLECTION_URI%/}" | sed 's|https://dev.azure.com/|https://pkgs.dev.azure.com/|')
+          FEED="$ARTIFACTS_FEED"
+
+          if [ -z "$FEED" ]; then
+            echo "##[error]artifactsFeed is required."
+            exit 1
+          fi
+
+          case "$FEED" in
+            */*/*|/*|*/)
+              echo "##[error]Invalid artifactsFeed '$FEED'. Use 'FeedName' for an organization-scoped feed or 'ProjectName/FeedName' for a project-scoped feed."
+              exit 1
+              ;;
+            */*)
+              PROJECT="${FEED%%/*}"
+              FEED_NAME="${FEED#*/}"
+              FEED_URL="${ARTIFACTS_ORG}/${PROJECT}/_packaging/${FEED_NAME}/nuget/v3/index.json"
+              ;;
+            *)
+              FEED_NAME="$FEED"
+              FEED_URL="${ARTIFACTS_ORG}/_packaging/${FEED_NAME}/nuget/v3/index.json"
+              ;;
+          esac
+
+          if ! echo "$FEED_URL" | grep -qiE '^https://.*/(nuget|v[0-9])/'; then
+            echo "##[error]Constructed feed URL does not look like a valid NuGet feed URL: $FEED_URL"
+            exit 1
+          fi
+
+          echo "Feed name: $FEED_NAME"
+          echo "Feed URL:  $FEED_URL"
+
+          CONFIG_CONTENT="<?xml version=\"1.0\" encoding=\"utf-8\"?>
+          <configuration>
+            <packageSources>
+              <clear/>
+              <add key=\"$FEED_NAME\" value=\"$FEED_URL\"/>
+            </packageSources>
+          </configuration>"
+
+          FOUND=0
+          while IFS= read -r -d '' configFile; do
+            echo "Overwriting: $configFile"
+            echo "$CONFIG_CONTENT" > "$configFile"
+            FOUND=$((FOUND + 1))
+          done < <(find "$SOURCE_DIR" -iname "nuget.config" -type f -print0)
+
+          if [ "$FOUND" -eq 0 ]; then
+            echo "No NuGet.config found. Creating one in root directory."
+            echo "$CONFIG_CONTENT" > "./NuGet.config"
+          fi
+
+          echo "##[section]All NuGet.config files ($FOUND found) overwritten to use only the pipeline feed."
+        displayName: 'Validate feed and overwrite all NuGet.config files'
+        condition: |
+          and(
+            succeeded(),
+            or(
+              eq(variables['Build.SourceBranch'], 'refs/heads/main'),
+              eq(variables['Build.SourceBranch'], 'refs/heads/master')
+            )
+          )
+        workingDirectory: ${{ parameters.rootDirectory }}
+        env:
+          ARTIFACTS_FEED: ${{ parameters.artifactsFeed }}
+          COLLECTION_URI: $(System.CollectionUri)
+          SOURCE_DIR: $(Build.SourcesDirectory)
+
+      # ------------------------------------------------------------
+      # Authenticate with Azure Artifacts (if feed provided)
+      # ------------------------------------------------------------
+      - task: NuGetAuthenticate@1
+        displayName: 'Authenticate with Azure Artifacts'
+
+      # ------------------------------------------------------------
+      # Restore local tools for lint, test coverage, or EF Core bundles
+      # ------------------------------------------------------------
+      - ${{ if or(parameters.lint, parameters.test, containsValue(parameters.publishTargets.*.mode, 'efbundle')) }}:
+          - bash: |
+              set -e
+
+              if [ "$LINT" != "True" ] && [ "$TEST" != "True" ] && dotnet ef --version >/dev/null 2>&1; then
+                exit 0
+              fi
+
+              dotnet tool restore
+            displayName: 'Restore .NET local tools'
+            workingDirectory: ${{ parameters.rootDirectory }}
+            env:
+              LINT: ${{ parameters.lint }}
+              TEST: ${{ parameters.test }}
+
+      # ------------------------------------------------------------
+      # Restore NuGet Dependencies
+      # ------------------------------------------------------------
+      - bash: |
+          set -e
+
+          RESTORE_ARGS=""
+
+          if [ "$NUGET_LOCK_FILE" = "True" ]; then
+            echo "Lock file mode enabled — using --locked-mode"
+            RESTORE_ARGS="$RESTORE_ARGS --locked-mode"
+          fi
+
+          if [ "$NUGET_AUDIT_ENABLED" = "True" ]; then
+            RESTORE_ARGS="$RESTORE_ARGS -p:NuGetAudit=true"
+            RESTORE_ARGS="$RESTORE_ARGS -p:NuGetAuditMode=$NUGET_AUDIT_MODE"
+            RESTORE_ARGS="$RESTORE_ARGS -p:NuGetAuditLevel=$NUGET_AUDIT_LEVEL"
+          fi
+
+          if [ "$NUGET_AUDIT_FAIL_BUILD" = "True" ]; then
+            RESTORE_ARGS="$RESTORE_ARGS -warnAsError:NU1901,NU1902,NU1903,NU1904"
+          fi
+
+          if [ -f "NuGet.config" ]; then
+            # shellcheck disable=SC2086 # split into separate arguments on purpose
+            dotnet restore "$SOLUTION_FILE" --configfile NuGet.config $RESTORE_ARGS
+          else
+            # shellcheck disable=SC2086 # split into separate arguments on purpose
+            dotnet restore "$SOLUTION_FILE" $RESTORE_ARGS
+          fi
+        displayName: 'Restore NuGet packages'
+        workingDirectory: ${{ parameters.rootDirectory }}
+        env:
+          SOLUTION_FILE: $(SOLUTION_FILE)
+          NUGET_LOCK_FILE: ${{ parameters.nugetLockFile }}
+          NUGET_AUDIT_ENABLED: ${{ parameters.nugetAudit.enabled }}
+          NUGET_AUDIT_MODE: ${{ parameters.nugetAudit.mode }}
+          NUGET_AUDIT_LEVEL: ${{ parameters.nugetAudit.level }}
+          NUGET_AUDIT_FAIL_BUILD: ${{ parameters.nugetAudit.failBuild }}
+
+      # ------------------------------------------------------------
+      # Check for License Violations (Only if Linting Enabled)
+      # ------------------------------------------------------------
+      - ${{ if eq(parameters.lint, true) }}:
+          - bash: |
+              set -e
+
+              if ! dotnet tool list --local | grep -q "nuget-license"; then
+                echo "##[error]nuget-license is not listed in the local tool manifest. Add it with: dotnet tool install nuget-license"
+                exit 1
+              fi
+
+              LICENSE_ARGS="-i $SOLUTION_FILE --include-transitive"
+              LICENSE_ARGS="$LICENSE_ARGS --allowed-license-types license-whitelist.json"
+              LICENSE_ARGS="$LICENSE_ARGS --error-only"
+
+              if [ -f "license-ignore.json" ]; then
+                echo "Found license-ignore.json — adding --ignored-packages"
+                LICENSE_ARGS="$LICENSE_ARGS --ignored-packages license-ignore.json"
+              fi
+
+              if [ -f "license-url-mapping.json" ]; then
+                echo "Found license-url-mapping.json — adding --licenseurl-to-license-mappings"
+                LICENSE_ARGS="$LICENSE_ARGS --licenseurl-to-license-mappings license-url-mapping.json"
+              fi
+
+              if [ -f "license-file-mapping.json" ]; then
+                echo "Found license-file-mapping.json — adding --licensefile-to-license-mappings"
+                LICENSE_ARGS="$LICENSE_ARGS --licensefile-to-license-mappings license-file-mapping.json"
+              fi
+
+              if [ -f "license-overwride.json" ]; then
+                echo "Found license-overwride.json — adding --override-package-information"
+                LICENSE_ARGS="$LICENSE_ARGS --override-package-information license-overwride.json"
+              fi
+
+              echo "Running: dotnet tool run nuget-license $LICENSE_ARGS"
+              eval "dotnet tool run nuget-license $LICENSE_ARGS"
+            displayName: 'Check for license violations'
+            workingDirectory: ${{ parameters.rootDirectory }}
+            env:
+              SOLUTION_FILE: $(SOLUTION_FILE)
+
+      # ------------------------------------------------------------
+      # Lint Code with dotnet-format (Only if Linting Enabled)
+      # ------------------------------------------------------------
+      - ${{ if eq(parameters.lint, true) }}:
+          - bash: |
+              set -e
+
+              dotnet format "$SOLUTION_FILE" \
+                --no-restore \
+                --verify-no-changes \
+                --severity error \
+                --verbosity detailed
+            displayName: 'Lint code with dotnet-format'
+            workingDirectory: ${{ parameters.rootDirectory }}
+            env:
+              SOLUTION_FILE: $(SOLUTION_FILE)
+
+      # ------------------------------------------------------------
+      # Build Projects
+      # ------------------------------------------------------------
+      - bash: |
+          set -e
+
+          version_args=()
+          if [ -n "$SEMVER_CORE" ]; then
+            version_args+=("-p:Version=$SEMVER_CORE")
+            version_args+=("-p:AssemblyVersion=$ASSEMBLY_VERSION")
+            version_args+=("-p:FileVersion=$ASSEMBLY_VERSION")
+            version_args+=("-p:IncludeSourceRevisionInInformationalVersion=false")
+            if [ -n "$SEMVER_FULLSEMVER" ]; then
+              version_args+=("-p:InformationalVersion=$SEMVER_FULLSEMVER")
+            fi
+          fi
+
+          dotnet build "$SOLUTION_FILE" -c Release --no-restore "${version_args[@]}"
+        displayName: 'Build projects'
+        workingDirectory: ${{ parameters.rootDirectory }}
+        env:
+          SOLUTION_FILE: $(SOLUTION_FILE)
+          SEMVER_CORE: $(semverCore)
+          SEMVER_FULLSEMVER: $(semverFullSemver)
+          ASSEMBLY_VERSION: $(assemblyVersion)
+
+      # ------------------------------------------------------------
+      # Run Unit Tests with VSTest and Code Coverage (Only if Testing Enabled)
+      # ------------------------------------------------------------
+      - ${{ if and(eq(parameters.test, true), eq(parameters.testRunner, 'vstest')) }}:
+          - bash: |
+              set -e
+
+              dotnet test "$SOLUTION_FILE" \
+                -c Release \
+                --no-build \
+                --collect:"XPlat Code Coverage" \
+                --logger "trx;LogFilePrefix=test-results" \
+                --results-directory ./TestResults/Coverage \
+                -- \
+                DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=opencover \
+                RunConfiguration.DisableAppDomain=true
+            displayName: 'Run unit tests with coverage'
+            workingDirectory: ${{ parameters.rootDirectory }}
+            env:
+              SOLUTION_FILE: $(SOLUTION_FILE)
+
+      # ------------------------------------------------------------
+      # Run Unit Tests with Microsoft Testing Platform and Code Coverage
+      # ------------------------------------------------------------
+      - ${{ if and(eq(parameters.test, true), eq(parameters.testRunner, 'mtp')) }}:
+          - bash: |
+              set -e
+
+              dotnet test \
+                --solution "$SOLUTION_FILE" \
+                -c Release \
+                --no-build \
+                --results-directory ./TestResults/Coverage \
+                --report-trx \
+                --coverage \
+                --coverage-output-format cobertura
+            displayName: 'Run unit tests with MTP coverage'
+            workingDirectory: ${{ parameters.rootDirectory }}
+            env:
+              SOLUTION_FILE: $(SOLUTION_FILE)
+
+      # ------------------------------------------------------------
+      # Publish Test Results (Only if Testing Enabled)
+      # ------------------------------------------------------------
+      - ${{ if eq(parameters.test, true) }}:
+          - task: PublishTestResults@2
+            displayName: 'Publish test results'
+            condition: always()
+            inputs:
+              testResultsFormat: 'VSTest'
+              testResultsFiles: '**/*.trx'
+              searchFolder: ${{ parameters.rootDirectory }}
+              mergeTestResults: true
+              failTaskOnFailedTests: true
+              testRunTitle: '.NET Tests'
+
+      # ------------------------------------------------------------
+      # Merge Coverage Reports (Only if Testing Enabled)
+      # ------------------------------------------------------------
+      - ${{ if eq(parameters.test, true) }}:
+          - bash: |
+              set -e
+
+              echo "Merging coverage reports..."
+
+              dotnet tool run reportgenerator \
+                -reports:./TestResults/Coverage/**/coverage.opencover.xml\;./TestResults/Coverage/**/*.cobertura.xml \
+                -targetdir:./TestResults/Coverage/Report \
+                -reporttypes:Html\;Cobertura \
+                -filefilters:-**/*.g.cs\;-**/*.Generated.cs
+
+              echo "Coverage report generated at ./TestResults/Coverage/Report"
+            displayName: 'Merge coverage reports'
+            workingDirectory: ${{ parameters.rootDirectory }}
+
+      # ------------------------------------------------------------
+      # Publish Code Coverage (Only if Testing Enabled)
+      # ------------------------------------------------------------
+      - ${{ if eq(parameters.test, true) }}:
+          - task: PublishCodeCoverageResults@2
+            displayName: 'Publish code coverage'
+            condition: always()
+            inputs:
+              summaryFileLocation: '${{ parameters.rootDirectory }}/TestResults/Coverage/Report/Cobertura.xml'
+              failIfCoverageEmpty: true
+
+      # ============================================================
+      # Publish Targets Loop
+      # Iterates over each entry in publishTargets and runs the
+      # appropriate packaging steps based on mode.
+      # ============================================================
+      - ${{ each target in parameters.publishTargets }}:
+          # ------------------------------------------------------------
+          # Publish: standard (${{ target.projects }})
+          # ------------------------------------------------------------
+          - ${{ if eq(target.mode, 'standard') }}:
+              - bash: |
+                  set -e
+
+                  mkdir -p "$STAGING_DIR"
+
+                  version_args=()
+                  if [ -n "$SEMVER_CORE" ]; then
+                    version_args+=("-p:Version=$SEMVER_CORE")
+                  fi
+                  echo "Searching for projects matching: $PROJECTS"
+
+                  find . -path "./$PROJECTS" -type f | while read -r PROJECT_FILE; do
+                    [ -f "$PROJECT_FILE" ] || continue
+
+                    PROJECT_NAME=$(basename "$(dirname "$PROJECT_FILE")")
+                    OUTPUT_DIR="${STAGING_DIR}/${PROJECT_NAME}"
+
+                    echo "=============================================================================="
+                    echo "Publishing project: $PROJECT_FILE -> $OUTPUT_DIR"
+                    echo "=============================================================================="
+
+                    dotnet publish "$PROJECT_FILE" \
+                      -o "$OUTPUT_DIR" \
+                      -c Release \
+                      "${version_args[@]}" \
+                      --no-build \
+                      --no-restore
+                  done
+                displayName: 'Publish standard: ${{ target.projects }}'
+                workingDirectory: ${{ parameters.rootDirectory }}
+                env:
+                  STAGING_DIR: $(Build.ArtifactStagingDirectory)/staging
+                  SEMVER_CORE: $(semverCore)
+                  PROJECTS: ${{ target.projects }}
+
+          # ------------------------------------------------------------
+          # Publish: zip (${{ target.projects }})
+          # ------------------------------------------------------------
+          - ${{ if eq(target.mode, 'zip') }}:
+              - bash: |
+                  set -e
+
+                  mkdir -p "$STAGING_DIR"
+                  mkdir -p "$ZIP_DIR"
+
+                  version_args=()
+                  if [ -n "$SEMVER_CORE" ]; then
+                    version_args+=("-p:Version=$SEMVER_CORE")
+                  fi
+                  archive_version="${SEMVER_CORE:-$BUILD_ID}"
+                  echo "Searching for projects matching: $PROJECTS"
+
+                  find . -path "./$PROJECTS" -type f | while read -r PROJECT_FILE; do
+                    [ -f "$PROJECT_FILE" ] || continue
+
+                    PROJECT_NAME=$(basename "$(dirname "$PROJECT_FILE")")
+                    OUTPUT_DIR="${STAGING_DIR}/${PROJECT_NAME}"
+
+                    echo "=============================================================================="
+                    echo "Publishing project: $PROJECT_FILE -> $OUTPUT_DIR"
+                    echo "=============================================================================="
+
+                    dotnet publish "$PROJECT_FILE" \
+                      -o "$OUTPUT_DIR" \
+                      -c Release \
+                      "${version_args[@]}" \
+                      --no-build \
+                      --no-restore
+
+                    ZIP_FILE="${ZIP_DIR}/${PROJECT_NAME}-${archive_version}.zip"
+                    echo "Zipping $OUTPUT_DIR -> $ZIP_FILE"
+                    (cd "$OUTPUT_DIR" && zip -r "$ZIP_FILE" .)
+
+                    echo "Created: $ZIP_FILE"
+                  done
+
+                  echo ""
+                  echo "=============================================================================="
+                  echo "Created ZIP Archives"
+                  echo "=============================================================================="
+                  ls -lh "$ZIP_DIR"
+                  echo "=============================================================================="
+                displayName: 'Publish zip: ${{ target.projects }}'
+                workingDirectory: ${{ parameters.rootDirectory }}
+                env:
+                  STAGING_DIR: $(Build.ArtifactStagingDirectory)/staging-zip
+                  ZIP_DIR: $(Build.ArtifactStagingDirectory)/zip
+                  SEMVER_CORE: $(semverCore)
+                  BUILD_ID: $(Build.BuildId)
+                  PROJECTS: ${{ target.projects }}
+
+          # ------------------------------------------------------------
+          # Publish: nuget (${{ target.projects }})
+          # ------------------------------------------------------------
+          - ${{ if eq(target.mode, 'nuget') }}:
+              - bash: |
+                  set -e
+
+                  mkdir -p "$PACKAGE_DIR"
+
+                  PACK_ARGS=(-c Release -o "$PACKAGE_DIR" --no-restore --no-build)
+                  if [ -n "$SEMVER_CORE" ]; then
+                    PACK_ARGS+=("-p:PackageVersion=$SEMVER_CORE")
+                  fi
+
+                  if [ "$INCLUDE_SYMBOLS" = "True" ]; then
+                    echo "Including symbols package"
+                    PACK_ARGS+=(--include-symbols -p:SymbolPackageFormat=snupkg)
+                  fi
+
+                  echo "Searching for projects matching: $PROJECTS"
+
+                  find . -path "./$PROJECTS" -type f | while read -r project; do
+                    echo "Packing project: $project"
+                    dotnet pack "$project" "${PACK_ARGS[@]}"
+
+                    if [ $? -ne 0 ]; then
+                      echo "ERROR: Failed to pack $project"
+                      exit 1
+                    fi
+                  done
+
+                  echo ""
+                  echo "=============================================================================="
+                  echo "Created NuGet Packages"
+                  echo "=============================================================================="
+                  ls -lh "$PACKAGE_DIR"
+                  echo "=============================================================================="
+                displayName: 'Create NuGet packages: ${{ target.projects }}'
+                workingDirectory: ${{ parameters.rootDirectory }}
+                env:
+                  PACKAGE_DIR: $(Build.ArtifactStagingDirectory)/packages
+                  SEMVER_CORE: $(semverCore)
+                  INCLUDE_SYMBOLS: ${{ coalesce(target.includeSymbols, true) }}
+                  PROJECTS: ${{ target.projects }}
+
+          # ------------------------------------------------------------
+          # Publish: efbundle (${{ target.projects }})
+          # ------------------------------------------------------------
+          - ${{ if eq(target.mode, 'efbundle') }}:
+              - bash: |
+                  set -e
+
+                  mkdir -p "$EFBUNDLE_DIR"
+
+                  if ! dotnet ef --version >/dev/null 2>&1; then
+                    echo "##[error]dotnet ef is not available. Install dotnet-ef in the local tool manifest or on the build agent."
+                    echo "Example: dotnet tool install dotnet-ef"
+                    exit 1
+                  fi
+
+                  bundle_version="${SEMVER_CORE:-$BUILD_ID}"
+                  echo "Searching for projects matching: $PROJECTS"
+
+                  FOUND=0
+                  while IFS= read -r PROJECT_FILE; do
+                    [ -f "$PROJECT_FILE" ] || continue
+                    FOUND=$((FOUND + 1))
+
+                    PROJECT_NAME=$(basename "$(dirname "$PROJECT_FILE")")
+                    BUNDLE_NAME="$OUTPUT_NAME"
+
+                    if [ -z "$BUNDLE_NAME" ]; then
+                      BUNDLE_NAME="${PROJECT_NAME}-${bundle_version}"
+
+                      if [ -n "$RUNTIME" ]; then
+                        BUNDLE_NAME="${BUNDLE_NAME}-${RUNTIME}"
+                      fi
+                    fi
+
+                    OUTPUT_FILE="${EFBUNDLE_DIR}/${BUNDLE_NAME}"
+
+                    echo "=============================================================================="
+                    echo "Creating EF Core migration bundle: $PROJECT_FILE -> $OUTPUT_FILE"
+                    echo "=============================================================================="
+
+                    BUNDLE_ARGS=(
+                      ef migrations bundle
+                      --project "$PROJECT_FILE"
+                      --configuration Release
+                      --output "$OUTPUT_FILE"
+                      --force
+                    )
+
+                    if [ -n "$STARTUP_PROJECT" ]; then
+                      BUNDLE_ARGS+=(--startup-project "$STARTUP_PROJECT")
+                    fi
+
+                    if [ -n "$DB_CONTEXT" ]; then
+                      BUNDLE_ARGS+=(--context "$DB_CONTEXT")
+                    fi
+
+                    if [ -n "$FRAMEWORK" ]; then
+                      BUNDLE_ARGS+=(--framework "$FRAMEWORK")
+                    fi
+
+                    if [ -n "$RUNTIME" ]; then
+                      BUNDLE_ARGS+=(--target-runtime "$RUNTIME")
+                    fi
+
+                    if [ "$SELF_CONTAINED" = "True" ]; then
+                      BUNDLE_ARGS+=(--self-contained)
+                    fi
+
+                    if [ "$NO_BUILD" = "True" ]; then
+                      BUNDLE_ARGS+=(--no-build)
+                    fi
+
+                    dotnet "${BUNDLE_ARGS[@]}"
+                    chmod +x "$OUTPUT_FILE"
+                  done < <(find . -path "./$PROJECTS" -type f)
+
+                  if [ "$FOUND" -eq 0 ]; then
+                    echo "##[error]No projects matched: $PROJECTS"
+                    exit 1
+                  fi
+
+                  echo ""
+                  echo "=============================================================================="
+                  echo "Created EF Core Migration Bundles"
+                  echo "=============================================================================="
+                  ls -lh "$EFBUNDLE_DIR"
+                  echo "=============================================================================="
+                displayName: 'Create EF Core migration bundles: ${{ target.projects }}'
+                workingDirectory: ${{ parameters.rootDirectory }}
+                env:
+                  EFBUNDLE_DIR: $(Build.ArtifactStagingDirectory)/efbundle
+                  SEMVER_CORE: $(semverCore)
+                  BUILD_ID: $(Build.BuildId)
+                  PROJECTS: ${{ target.projects }}
+                  STARTUP_PROJECT: ${{ coalesce(target.startupProject, '') }}
+                  DB_CONTEXT: ${{ coalesce(target.context, '') }}
+                  FRAMEWORK: ${{ coalesce(target.framework, '') }}
+                  RUNTIME: ${{ coalesce(target.runtime, '') }}
+                  SELF_CONTAINED: ${{ coalesce(target.selfContained, false) }}
+                  NO_BUILD: ${{ coalesce(target.noBuild, true) }}
+                  OUTPUT_NAME: ${{ coalesce(target.outputName, '') }}
+
+          # ------------------------------------------------------------
+          # Publish: docker (${{ target.projects }})
+          # ------------------------------------------------------------
+          - ${{ if eq(target.mode, 'docker') }}:
+              - bash: |
+                  set -e
+
+                  mkdir -p "$DOCKER_DIR"
+
+                  echo "Searching for projects matching: $PROJECTS"
+
+                  find . -path "./$PROJECTS" -type f | while read -r PROJECT_FILE; do
+                    [ -f "$PROJECT_FILE" ] || continue
+
+                    echo "=============================================================================="
+                    echo "Publishing container for: $PROJECT_FILE"
+                    echo "=============================================================================="
+
+                    version_args=()
+                    if [ -n "$SEMVER_CORE" ]; then
+                      version_args+=("-p:Version=$SEMVER_CORE")
+                    fi
+
+                    dotnet publish "$PROJECT_FILE" \
+                      -c Release \
+                      /t:PublishContainer \
+                      -p:ContainerArchiveOutputPath="$DOCKER_DIR" \
+                      "${version_args[@]}" \
+                      -p:ContainerImageTag="${SEMVER_SEMVER:-$BUILD_ID}" \
+                      --no-build \
+                      --no-restore
+                  done
+                displayName: 'Publish Docker images: ${{ target.projects }}'
+                workingDirectory: ${{ parameters.rootDirectory }}
+                env:
+                  DOCKER_DIR: $(Build.ArtifactStagingDirectory)/docker
+                  SEMVER_CORE: $(semverCore)
+                  SEMVER_SEMVER: $(semverSemver)
+                  BUILD_ID: $(Build.BuildId)
+                  PROJECTS: ${{ target.projects }}
+
+      # ------------------------------------------------------------
+      # Upload each artifact once after all its targets are staged
+      # ------------------------------------------------------------
+      # Upload all standard outputs.
+      - ${{ if and(eq(parameters.publishArtifacts, true), containsValue(parameters.publishTargets.*.mode, 'standard')) }}:
+          - task: PublishPipelineArtifact@1
+            displayName: 'Upload standard artifacts'
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/staging'
+              artifact: 'dotnet${{ parameters.jobNameSuffix }}'
+              publishLocation: 'pipeline'
+      # Upload all zip outputs.
+      - ${{ if and(eq(parameters.publishArtifacts, true), containsValue(parameters.publishTargets.*.mode, 'zip')) }}:
+          - task: PublishPipelineArtifact@1
+            displayName: 'Upload zip artifacts'
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/zip'
+              artifact: 'zip${{ parameters.jobNameSuffix }}'
+              publishLocation: 'pipeline'
+      # Upload all nuget outputs.
+      - ${{ if and(eq(parameters.publishArtifacts, true), containsValue(parameters.publishTargets.*.mode, 'nuget')) }}:
+          - task: PublishPipelineArtifact@1
+            displayName: 'Upload nuget artifacts'
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/packages'
+              artifact: 'nuget-packages${{ parameters.jobNameSuffix }}'
+              publishLocation: 'pipeline'
+      # Upload all efbundle outputs.
+      - ${{ if and(eq(parameters.publishArtifacts, true), containsValue(parameters.publishTargets.*.mode, 'efbundle')) }}:
+          - task: PublishPipelineArtifact@1
+            displayName: 'Upload efbundle artifacts'
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/efbundle'
+              artifact: 'efbundle${{ parameters.jobNameSuffix }}'
+              publishLocation: 'pipeline'
+      # Upload all docker outputs.
+      - ${{ if and(eq(parameters.publishArtifacts, true), containsValue(parameters.publishTargets.*.mode, 'docker')) }}:
+          - task: PublishPipelineArtifact@1
+            displayName: 'Upload docker artifacts'
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/docker'
+              artifact: 'docker${{ parameters.jobNameSuffix }}'
+              publishLocation: 'pipeline'

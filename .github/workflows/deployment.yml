@@ -2,7 +2,7 @@
 # Workflow: deployment.yml
 #
 # Purpose:
-#   Deployment workflow for Blueprint.Common.
+#   Deployment workflow for AzureDevOps.Pipelines.
 #
 # Supports:
 #   - GitHub-hosted runners
@@ -73,4 +73,4 @@ jobs:
           {"customTag": "latest", "annotated": true, "force": true}
         ]
       version: ${{ needs.version.outputs.json }}
-      environment: Blueprint.Common
+      environment: AzureDevOps.Pipelines
